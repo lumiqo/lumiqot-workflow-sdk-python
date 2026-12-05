@@ -54,12 +54,24 @@ async def _work(workflow, db):
         raise
 
 
-async def serve(workflow, db, stop):
+def nats_settings():
     url, token = os.environ.get("NATS_URL"), os.environ.get("NATS_TOKEN")
-    parsed = urlsplit(url or "")
-    if (parsed.scheme not in ("nats", "tls") or not parsed.hostname or parsed.username is not None
-            or parsed.password is not None or parsed.query or parsed.fragment or not token):
-        raise ValueError("set NATS_URL without credentials and provide NATS_TOKEN")
+    error = "set NATS_URL without credentials and provide NATS_TOKEN"
+    try:
+        parsed = urlsplit(url or "")
+        port = parsed.port
+    except ValueError:
+        raise ValueError(error) from None
+    if (parsed.scheme not in ("nats", "tls") or not parsed.hostname or port == 0
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or not token or not token.strip()
+            or any(character.isspace() for character in url)):
+        raise ValueError(error)
+    return url, token
+
+
+async def serve(workflow, db, stop):
+    url, token = nats_settings()
 
     async def report_error(_error):
         LOG.warning("NATS connection error")

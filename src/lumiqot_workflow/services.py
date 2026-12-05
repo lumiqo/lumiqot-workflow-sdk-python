@@ -46,6 +46,7 @@ class Gitea:
     definition_sha: str
     task_branch: str = "main"
     artifact_branch: str = "main"
+    tea: str = field(default="tea", kw_only=True, repr=False)
 
     def __post_init__(self):
         host = urlsplit(self.host)
@@ -72,7 +73,7 @@ class Gitea:
         return f"repos/{self.task_repo}"
 
     def api(self, endpoint, payload=None):
-        args = ["tea", "api", "--login", self.login]
+        args = [self.tea, "api", "--login", self.login]
         if payload is not None:
             args.extend(["--method", "POST", "--data", "@-"])
         data = None if payload is None else json.dumps(payload).encode()
@@ -88,12 +89,16 @@ class Gitea:
             yield from rows
         raise Retryable("Gitea pagination limit exceeded")
 
-    def identity(self, repo, repo_id):
+    def _repository(self, repo, repo_id):
         result = self.api(f"repos/{repo}")
         if (not isinstance(result, dict) or type(result.get("id")) is not int
                 or result["id"] != repo_id
                 or result.get("full_name") != repo):
             raise Retryable("Gitea repository identity changed")
+        return result
+
+    def identity(self, repo, repo_id):
+        self._repository(repo, repo_id)
         return f"{self.host}/{repo}.git"
 
     def issue(self, number):

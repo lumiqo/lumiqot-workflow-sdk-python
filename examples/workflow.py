@@ -5,26 +5,17 @@ import logging
 import os
 import signal
 
-from lumiqot_workflow import Gitea, Task, Workflow
+from lumiqot_workflow import Task, installed_workflow
 
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    gitea = Gitea(
-        host=os.environ["GITEA_URL"],
-        login=os.environ["GITEA_LOGIN"],
-        task_repo=os.environ["TASK_REPO"],
-        task_repo_id=int(os.environ["TASK_REPO_ID"]),
-        artifact_repo=os.environ["ARTIFACT_REPO"],
-        artifact_repo_id=int(os.environ["ARTIFACT_REPO_ID"]),
-        artifact_identity=os.environ["ARTIFACT_IDENTITY"],
-        definition_sha=os.environ["DEFINITION_SHA"],
-    )
-    workflow = Workflow(
-        "review-demo", database=os.environ["WORKFLOW_DB"], gitea=gitea,
+    workflow = installed_workflow(
+        "review", "review-demo",
         root_types={"plan"}, root_authors={int(os.environ["ROOT_AUTHOR_ID"])},
         artifact_paths={"plan": ["plan.md"], "review": ["review.md"], "summary": ["summary.md"]},
     )
+    logging.info("Root Issue marker: %s", workflow.root_marker)
 
     @workflow.on_artifact("plan")
     def start_reviews(ctx, plan):

@@ -178,6 +178,7 @@ class Workflow:
             db.executescript(SCHEMA)
             config = asdict(self.gitea)
             config.pop("login")
+            config.pop("tea")
             config.update(name=self.name, stream=self.stream, types=sorted(self.root_types),
                           authors=sorted(self.root_authors), paths=self.paths,
                           maps=sorted(self._maps), reduces=sorted(self._reduces))

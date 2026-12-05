@@ -17,25 +17,62 @@ durable name and persistent SQLite file for each workflow instance. Run one
 process per database and durable. The SDK binds the durable to the database
 using JetStream consumer metadata.
 
-Build a wheel with `uv build --wheel` and install the resulting wheel in the
-workflow environment. [The sample](examples/workflow.py) reads these settings
-from the service environment.
+Build a wheel with `uv build --wheel` and install it in the workflow environment.
 
-| Variable | Value |
+### Installed workflows
+
+Use `installed_workflow` in a Workflow Installer service. The repository
+alias is the key under `repositories` in the package manifest. Choose a
+workflow name unique within the installation and pass the permitted root
+artifact types, numeric Gitea author IDs, and expected artifact paths.
+
+```python
+from lumiqot_workflow import installed_workflow
+
+workflow = installed_workflow(
+    "review", "review-demo",
+    root_types={"plan"},
+    root_authors={42},
+    artifact_paths={"plan": ["plan.md"], "review": ["review.md"], "summary": ["summary.md"]},
+)
+```
+
+[The runnable example](examples/workflow.py) uses the `review` alias and
+reads the operator's allowed author ID from `ROOT_AUTHOR_ID`. Install a
+package whose task template includes the artifact definitions below.
+
+The factory resolves its configuration from these sources:
+
+| Source | Values |
 | --- | --- |
-| `NATS_URL`, `NATS_TOKEN` | JetStream server URL without credentials and its token |
-| `GITEA_URL`, `GITEA_LOGIN` | Gitea base URL without credentials or a trailing slash, and the named `tea` login for that instance |
-| `TASK_REPO`, `TASK_REPO_ID` | Task repository REST slug and numeric Gitea repository ID |
-| `ARTIFACT_REPO`, `ARTIFACT_REPO_ID` | Persistent Local companion REST slug and numeric Gitea repository ID |
-| `ARTIFACT_IDENTITY` | Worker repository identifier for that companion, as used in `artifact_commit.repository` |
-| `DEFINITION_SHA` | Full commit SHA in the ordinary task repository that pins the artifact definitions |
-| `WORKFLOW_DB` | SQLite file in a private, persistent directory |
-| `ROOT_AUTHOR_ID` | Gitea numeric user ID allowed to open sample root Issues |
+| `LUMIQOT_WORKFLOW_CONFIG` | Installer YAML record containing the task repository host, instance, slug, numeric ID, and published `initial_commit` |
+| Worker configuration | Defaults to `~/.config/lumiqot/worker.json`. Pass an absolute `worker_config` path for a custom Worker configuration. The factory runs the bundled Worker's read-only `gitea-status` through `lumiqot` on PATH and uses the instance's named `tea` login. |
+| Persistent Local registry | The registered companion for the installed task's instance and numeric ID. The factory checks both repository IDs and the companion marker through Gitea. |
+| `LUMIQOT_WORKFLOW_STATE_DIR` | Persistent state directory, which must match the installation record. The database is `<name>.sqlite3` within it. |
+| `NATS_URL`, `NATS_TOKEN` | JetStream URL without credentials and the service token. Use the Installer-provided environment for construction and `run()`. |
 
-Use the managed installation and Persistent Local mapping to configure the
-repository pair. Both REST slugs belong to the configured Gitea instance.
-`Gitea` defaults both branches to `main`. `Workflow` defaults to the
-`LUMIQO_EVENTS` stream with the `lumiqo.events.issue.*` filter.
+The definition pin comes from the task template's published `initial_commit`.
+The durable and root marker use the effective name
+`<installation-id>-<name>`. Keep the name and state directory stable across
+restarts. The stream defaults to `LUMIQO_EVENTS`, with the
+`lumiqo.events.issue.*` filter.
+
+The task repository's companion must already be provisioned by the Worker.
+If it has never been provisioned, have an authorized operator complete a
+regular Worker job in the task repository before starting the service.
+The factory raises `ValueError` for missing, ambiguous, or inconsistent
+environment configuration. Construction reads configuration and verifies
+repositories. Database creation and NATS binding happen in `run()`.
+
+### Explicit configuration
+
+For a manually provisioned repository pair, or to resume an existing
+deployment with a different definition pin, durable, or database path,
+continue to construct `Gitea(...)` and `Workflow(...)` directly.
+Supply the verified REST slugs and IDs, Worker companion identifier,
+credential-free base URL, named `tea` login, and full definition commit SHA.
+`Gitea` defaults both branches to `main`. Preserve the existing workflow
+name, database and consumer when resuming a deployment.
 
 Commit version 1 definitions under `.lumiqo/artifacts/` in the task repository
 at the pinned revision. For the sample, create `plan.yaml`, `review.yaml`, and
@@ -64,11 +101,12 @@ blobs for outputs. Git LFS materialization is outside this version's API.
 After the sample logs that the consumer is ready, an allowlisted author can open a tagged Issue
 with the `codex` label in the configured task repository. For the sample,
 include the following standalone lines and ask for `plan.md` in the artifact
-directory.
+directory. This example assumes installation ID `w1`. Use the exact marker
+reported by the sample or returned by `workflow.root_marker`.
 
 ```text
 /ai artifact-type plan
-<!-- lumiqot-workflow-root:review-demo -->
+<!-- lumiqot-workflow-root:w1-review-demo -->
 ```
 
 Admission requires both the Issue creation time and the event timestamp to be
@@ -158,3 +196,6 @@ integration tests use temporary Git repositories and the real collector, and
 start an isolated loopback `nats-server` with temporary storage. They skip if
 the corresponding binaries are missing. Gitea calls are mocked. No running
 Lumiqot service is needed.
+
+The factory tests use synthetic Installer and Worker configuration files,
+an isolated environment, and mocked CLI responses.
