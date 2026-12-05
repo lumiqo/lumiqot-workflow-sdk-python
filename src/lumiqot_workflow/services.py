@@ -6,7 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from .model import Artifact, Rejected, Retryable, SHA, SLUG, relative_path
+from .model import MAX_ARTIFACT_READ_BYTES, Artifact, Rejected, Retryable, SHA, SLUG, relative_path
+
+
+LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\n"
 
 
 def command(args, *, payload=None, timeout=30, accept=(0,)):
@@ -163,6 +166,8 @@ class Gitea:
             output = root / "output"
             output.mkdir()
             prefix = f"results/{number}/"
+            cached = {}
+            remaining = MAX_ARTIFACT_READ_BYTES
             for mode, object_id, name in tree_entries(git, sha, prefix):
                 if mode not in (b"100644 blob", b"100755 blob") or not name.startswith(prefix):
                     raise Rejected("artifact tree contains a non-regular entry")
@@ -172,9 +177,13 @@ class Gitea:
                     raise Rejected("invalid artifact path") from None
                 path.parent.mkdir(parents=True, exist_ok=True)
                 content = git_blob(git, object_id)
-                if content.startswith(b"version https://git-lfs.github.com/spec/v1\n"):
+                if content.startswith(LFS_POINTER):
                     raise Rejected("Git LFS pointer requires materialization")
                 path.write_bytes(content)
+                relative = name.removeprefix(prefix)
+                if relative in expected_paths and len(content) <= remaining:
+                    cached[relative] = content
+                    remaining -= len(content)
             result = command(
                 ["artifact-collector", "scan", str(output), "--definition", str(definition), "--json"],
                 accept=(0, 1),
@@ -192,7 +201,36 @@ class Gitea:
             paths = tuple(sorted(file["path"] for file in files))
             if paths != expected_paths or any(not (output / path).is_file() for path in paths):
                 raise Rejected("collector paths differ from expected paths")
-        return Artifact(number, kind, self.artifact_identity, self.artifact_branch, sha, paths)
+        artifact = Artifact(number, kind, self.artifact_identity, self.artifact_branch, sha, paths)
+        object.__setattr__(artifact, "_verified_files", cached)
+        return artifact
+
+    def _artifact_reader(self, artifact, cached, resources):
+        git = None
+
+        def read(path):
+            nonlocal git
+            if path in cached:
+                return cached[path]
+            if git is None:
+                if (artifact.repository != self.artifact_identity
+                        or artifact.branch != self.artifact_branch or not SHA.fullmatch(artifact.sha)
+                        or type(artifact.issue) is not int or artifact.issue < 1):
+                    raise Rejected("invalid recorded artifact commit")
+                url = self.identity(self.artifact_repo, self.artifact_repo_id)
+                root = Path(resources.enter_context(TemporaryDirectory()))
+                git = fetch_commit(root / "artifact.git", url, artifact.sha)
+            filename = f"results/{artifact.issue}/{path}"
+            object_id = regular_blob_id(git, artifact.sha, filename)
+            size = int(command([*git, "cat-file", "-s", object_id]).stdout)
+            if size > MAX_ARTIFACT_READ_BYTES:
+                raise ValueError("artifact file exceeds the 8 MiB read limit")
+            content = git_blob(git, object_id)
+            if content.startswith(LFS_POINTER):
+                raise Rejected("Git LFS pointer requires materialization")
+            return content
+
+        return read
 
 
 def issue_lines(issue):
@@ -213,15 +251,33 @@ def has_label(issue, name):
     )
 
 
-def fetch_git(directory, url, branch, sha):
+def init_git(directory):
     directory.mkdir()
     git = ["git", "-C", str(directory)]
-    ref = f"refs/heads/{branch}"
-    command([*git, "check-ref-format", ref])
     command([*git, "init", "--bare", "--quiet"])
+    return git
+
+
+def fetch_ref(git, url, ref):
     # Never follow a server redirect to another repository.
     command([*git, "-c", "http.followRedirects=false", "fetch", "--no-tags",
              url, ref], timeout=60)
+
+
+def fetch_commit(directory, url, sha):
+    git = init_git(directory)
+    fetch_ref(git, url, sha)
+    actual = command([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"]).stdout.strip()
+    if actual != sha.encode("ascii"):
+        raise Rejected("fetched commit differs from verified SHA")
+    return git
+
+
+def fetch_git(directory, url, branch, sha):
+    git = init_git(directory)
+    ref = f"refs/heads/{branch}"
+    command([*git, "check-ref-format", ref])
+    fetch_ref(git, url, ref)
     obj = command([*git, "cat-file", "-t", sha])
     if obj.stdout.strip() != b"commit":
         raise Rejected("expected a commit SHA")
@@ -232,7 +288,7 @@ def fetch_git(directory, url, branch, sha):
 
 
 def tree_entries(git, sha, path):
-    listing = command([*git, "ls-tree", "-rz", sha, "--", path]).stdout
+    listing = command([*git, "--literal-pathspecs", "ls-tree", "-rz", sha, "--", path]).stdout
     for entry in listing.split(b"\0")[:-1]:
         header, filename = entry.split(b"\t", 1)
         mode, object_id = header.rsplit(b" ", 1)
@@ -246,8 +302,12 @@ def git_blob(git, object_id):
     return command([*git, "cat-file", "blob", object_id]).stdout
 
 
-def regular_blob(git, sha, path):
+def regular_blob_id(git, sha, path):
     rows = list(tree_entries(git, sha, path))
     if len(rows) != 1 or rows[0][0] not in (b"100644 blob", b"100755 blob") or rows[0][2] != path:
-        raise Rejected("missing regular definition blob")
-    return git_blob(git, rows[0][1])
+        raise Rejected("missing regular Git blob")
+    return rows[0][1]
+
+
+def regular_blob(git, sha, path):
+    return git_blob(git, regular_blob_id(git, sha, path))

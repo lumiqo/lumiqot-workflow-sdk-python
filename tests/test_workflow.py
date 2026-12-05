@@ -18,6 +18,7 @@ from nats.aio.msg import Msg
 
 from lumiqot_workflow import Artifact, Gitea, Task, Workflow
 from lumiqot_workflow.model import PREFIX, Rejected, Retryable
+from lumiqot_workflow.services import fetch_commit
 from lumiqot_workflow.transport import bind
 
 DEFINITION = """version: 1
@@ -302,6 +303,96 @@ class CollectorTests(unittest.TestCase):
                 # The commit remains available only on the other branch.
                 with self.assertRaises((Rejected, Retryable)):
                     gitea.verify(42, "report", {**commit, "sha": bad_sha}, ("report.md",))
+
+    def test_hook_reads_cached_bytes_and_restores_old_sha_after_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            definitions = root / "task"
+            artifacts = root / "artifact"
+            pinned = self.repository(definitions, {".lumiqo/artifacts/report.yaml": DEFINITION})
+            path = "results/42/report.md"
+            sha = self.repository(artifacts, {path: "café", "results/43/report.md": "private"})
+            gitea = replace(config(), definition_sha=pinned)
+            seen = []
+
+            def new_workflow():
+                workflow = Workflow(
+                    "artifact-read", database=root / "state.db", gitea=gitea,
+                    root_types={"report"}, root_authors={20},
+                    artifact_paths={"report": ["report.md"]},
+                )
+
+                @workflow.on_artifact("report")
+                def read(ctx, artifact):
+                    for rejected in ("../43/report.md", "results/42/report.md", "./report.md",
+                                     "/report.md", "report.md\\", "other.md", "."):
+                        with self.assertRaises(ValueError):
+                            artifact.read_bytes(rejected)
+                    self.assertEqual(artifact.read_bytes("report.md"), "café".encode())
+                    self.assertEqual(artifact.read_text("report.md"), "café")
+                    self.assertEqual(artifact.read_text("report.md", "latin-1"), "cafÃ©")
+                    seen.append(artifact)
+
+                return workflow
+
+            workflow = new_workflow()
+            actual_issue = issue(42, f"/ai artifact-type report\n{workflow.root_marker}",
+                                 20, stamp(1))
+            event = envelope(42, "report", "completed")
+            event["artifact_commit"]["sha"] = sha
+            with (
+                patch.object(Gitea, "issue", return_value=actual_issue),
+                patch.object(Gitea, "identity", autospec=True,
+                             side_effect=lambda _, slug, _id: str(
+                                 definitions if slug == gitea.task_repo else artifacts)) as identity,
+                patch("lumiqot_workflow.services.fetch_commit", wraps=fetch_commit) as fetch,
+            ):
+                with closing(workflow._open()) as db:
+                    workflow._receive(db, event["type"], json.dumps(event).encode())
+                    workflow._event(db, db.execute("SELECT * FROM events").fetchone())
+                    hook = db.execute("SELECT * FROM hooks").fetchone()
+                    metadata = json.loads(db.execute("SELECT artifact FROM issues").fetchone()[0])
+                    self.assertEqual(metadata, {
+                        "issue": 42, "type": "report", "repository": gitea.artifact_identity,
+                        "branch": "main", "sha": sha, "paths": ["report.md"],
+                    })
+                    identity.reset_mock()
+                    workflow._hook(db, hook)
+                    identity.assert_not_called()
+                    fetch.assert_not_called()
+                    with self.assertRaises(RuntimeError):
+                        seen[-1].read_bytes("report.md")
+                    # Model a still-pending hook in a reopened database.
+                    with db:
+                        db.execute("UPDATE hooks SET done=0")
+
+                (artifacts / path).write_text("updated branch contents")
+                self.commit(artifacts)
+                restarted = new_workflow()
+                with closing(restarted._open()) as db:
+                    hook = db.execute("SELECT * FROM hooks").fetchone()
+                    shallow = root / "shallow"
+                    subprocess.run(
+                        ["git", "clone", "--quiet", "--depth=1", artifacts.as_uri(), str(shallow)],
+                        check=True,
+                    )
+                    with patch.object(Gitea, "identity", return_value=str(shallow)):
+                        with self.assertRaises(Retryable):
+                            restarted._hook(db, hook)
+                    self.assertEqual(db.execute("SELECT done FROM hooks").fetchone()[0], 0)
+
+                    with patch("lumiqot_workflow.services.MAX_ARTIFACT_READ_BYTES", 4):
+                        with self.assertRaisesRegex(ValueError, "read limit"):
+                            restarted._hook(db, hook)
+                    self.assertEqual(db.execute("SELECT done FROM hooks").fetchone()[0], 0)
+                    fetch.reset_mock()
+                    restarted._hook(db, hook)
+                    self.assertEqual(fetch.call_count, 1)
+                    self.assertEqual(fetch.call_args.args[2], sha)
+                    self.assertEqual(db.execute("SELECT done FROM hooks").fetchone()[0], 1)
+                    self.assertEqual(len(seen), 2)
+                    with self.assertRaises(RuntimeError):
+                        seen[-1].read_text("report.md")
 
 
 @unittest.skipUnless(shutil.which("nats-server"), "requires nats-server")

@@ -28,6 +28,8 @@ def main():
 
     @workflow.on_artifact("plan")
     def start_reviews(ctx, plan):
+        if not plan.read_text("plan.md").strip():
+            raise ValueError("plan.md must contain a plan")
         ctx.create_issues("review", [
             Task("correctness", "Review correctness",
                  "Review the plan for correctness. Write review.md to the artifact directory."),

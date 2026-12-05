@@ -9,6 +9,7 @@ before calling Python hooks.
 
 Use Python 3.11+ on Linux, Git with an existing Gitea credential helper, an
 authenticated named `tea` login, the standard `artifact-collector` CLI, and NATS Server 2.10+ with JetStream.
+The wheel requires `nats-py>=2.14.0,<3` for the JetStream consumer creation timestamp.
 The task repository must already be enabled for the Worker, have Persistent
 Local enabled, and have the `codex` label. The account used by `tea` must be
 authorized to create Issues in that repository. Use a dedicated JetStream
@@ -92,6 +93,25 @@ requires explicit reconciliation of pending work and the event cursor.
   inputs.
 - `await workflow.run(stop=stop_event)` operates the consumer and SQLite
   queues. Set the optional asyncio event to request a graceful stop.
+
+### Reading verified files
+
+Call `artifact.read_bytes(path)` or `artifact.read_text(path, encoding="utf-8")`
+inside a map or reduce hook. Pass a relative string from `artifact.paths`,
+such as `"reports/summary.md"`. The SDK rejects unsafe paths and files outside
+the verified list. Each read returns the whole file and is limited to 8 MiB
+per file. Invalid paths and oversized files raise `ValueError`. Text decoding
+is strict. Reading an allowed path on a metadata-only artifact or after the
+hook returns raises `RuntimeError`. You can keep the returned bytes or text
+after the hook and continue using the artifact metadata.
+
+The SDK reuses up to 8 MiB of verified file data per artifact for the four
+most recently cached artifacts in the running workflow. On a cache miss
+or after a restart, it fetches the recorded commit SHA from the configured,
+identity-checked repository on the first uncached read for that artifact in
+the hook. A missing commit or failed fetch fails the read. The SDK does not
+substitute branch contents. The SQLite database stores artifact metadata.
+Hooks that only use metadata need no content fetch.
 
 The first version supports one sealed child batch per root and output type.
 Use distinct types for separate stages. Plan the full set in one hook call.

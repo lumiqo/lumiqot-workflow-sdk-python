@@ -6,6 +6,8 @@ import logging
 import os
 import sqlite3
 import time
+from collections import OrderedDict
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
@@ -138,6 +140,7 @@ class Workflow:
             raise ValueError("expected configured root types and allowed Gitea author IDs")
         self._maps = {}
         self._reduces = {}
+        self._recent_artifacts = OrderedDict()
 
     @property
     def root_marker(self):
@@ -272,6 +275,10 @@ class Workflow:
                 )
             db.execute("UPDATE events SET outcome=?, last_error=? WHERE id=?",
                        (outcome, diagnosis, row["id"]))
+        if verified and verified._verified_files:
+            self._recent_artifacts[verified] = verified._verified_files
+            if len(self._recent_artifacts) > 4:
+                self._recent_artifacts.popitem(last=False)
 
     def _schedule_reduce(self, db, root, kind):
         if kind not in self._reduces:
@@ -306,16 +313,22 @@ class Workflow:
             fields["paths"] = tuple(fields["paths"])
             artifacts.append(Artifact(**fields))
         artifacts = tuple(artifacts)
-        with db:
+        with db, ExitStack() as resources:
             # Begin before the callback so all plan writes roll back if it fails.
             db.execute("BEGIN IMMEDIATE")
             context = Context(self, db, hook, artifacts)
             try:
+                for artifact in artifacts:
+                    cached = self._recent_artifacts.get(artifact, {})
+                    reader = self.gitea._artifact_reader(artifact, cached, resources)
+                    object.__setattr__(artifact, "_reader", reader)
                 result = callback(context, artifacts[0] if hook["mode"] == "map" else artifacts)
                 if asyncio.iscoroutine(result):
                     result.close()
                     raise TypeError("hook must be synchronous")
             finally:
+                for artifact in artifacts:
+                    object.__setattr__(artifact, "_reader", None)
                 context._db = None
             db.execute("UPDATE hooks SET done=1, last_error=NULL WHERE id=?", (hook["id"],))
 
@@ -383,4 +396,5 @@ class Workflow:
             try:
                 await serve(self, db, stop)
             finally:
+                self._recent_artifacts.clear()
                 db.close()
