@@ -1,0 +1,93 @@
+import asyncio
+import logging
+import os
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import nats
+from nats.errors import Error, TimeoutError
+from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
+from nats.js.errors import NotFoundError
+
+from .model import FILTER
+
+LOG = logging.getLogger(__name__)
+OWNER_KEY = "lumiqot-workflow-db"
+
+
+async def bind(workflow, db, js):
+    with db:
+        db.execute("INSERT OR IGNORE INTO settings VALUES ('consumer_owner', ?)", (uuid4().hex,))
+    owner = db.execute("SELECT value FROM settings WHERE key='consumer_owner'").fetchone()[0]
+    saved = db.execute("SELECT value FROM settings WHERE key='consumer'").fetchone()
+    try:
+        info = await js.consumer_info(workflow.stream, workflow.name)
+    except NotFoundError:
+        if saved:
+            raise RuntimeError("durable consumer deleted; reconcile before resuming") from None
+        info = await js.add_consumer(workflow.stream, config=ConsumerConfig(
+            durable_name=workflow.name, filter_subject=FILTER, ack_policy=AckPolicy.EXPLICIT,
+            deliver_policy=DeliverPolicy.NEW, ack_wait=60, max_ack_pending=1,
+            metadata={OWNER_KEY: owner},
+        ))
+    config = info.config
+    if (config.metadata or {}).get(OWNER_KEY) != owner:
+        raise RuntimeError("durable consumer belongs to a different database")
+    if (config.filter_subject != FILTER or config.ack_policy != AckPolicy.EXPLICIT
+            or config.deliver_policy != DeliverPolicy.NEW or config.deliver_subject
+            or config.max_ack_pending != 1 or config.max_deliver != -1):
+        raise RuntimeError("unexpected durable consumer configuration")
+    generation = info.created.isoformat()
+    if saved and generation != saved[0]:
+        raise RuntimeError("durable consumer replaced; reconcile before resuming")
+    with db:
+        db.execute("INSERT OR IGNORE INTO settings VALUES ('consumer', ?)", (generation,))
+    return await js.pull_subscribe_bind(stream=workflow.stream, consumer=workflow.name)
+
+
+async def _work(workflow, db):
+    job = asyncio.create_task(asyncio.to_thread(workflow._step, db))
+    try:
+        await asyncio.shield(job)
+    except asyncio.CancelledError:
+        await job
+        raise
+
+
+async def serve(workflow, db, stop):
+    url, token = os.environ.get("NATS_URL"), os.environ.get("NATS_TOKEN")
+    parsed = urlsplit(url or "")
+    if (parsed.scheme not in ("nats", "tls") or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment or not token):
+        raise ValueError("set NATS_URL without credentials and provide NATS_TOKEN")
+
+    async def report_error(_error):
+        LOG.warning("NATS connection error")
+
+    try:
+        nc = await nats.connect(url, token=token, connect_timeout=3,
+                                max_reconnect_attempts=5, error_cb=report_error)
+    except (Error, OSError, ValueError):
+        raise RuntimeError("NATS connection failed") from None
+    try:
+        sub = await bind(workflow, db, nc.jetstream())
+        LOG.info("JetStream consumer ready")
+        while stop is None or not stop.is_set():
+            await _work(workflow, db)
+            try:
+                messages = await sub.fetch(1, timeout=1)
+                for msg in messages:
+                    workflow._receive(db, msg.subject, msg.data)
+                    await msg.ack_sync(timeout=5)
+            except TimeoutError:
+                if nc.is_closed:
+                    raise RuntimeError("NATS connection closed") from None
+            except Error:
+                if nc.is_closed:
+                    raise RuntimeError("NATS connection closed") from None
+                LOG.warning("NATS delivery interrupted")
+                await asyncio.sleep(1)
+    except Error:
+        raise RuntimeError("JetStream operation failed") from None
+    finally:
+        await nc.close()
