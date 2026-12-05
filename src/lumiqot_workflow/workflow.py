@@ -196,6 +196,24 @@ class Workflow:
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}
                 if "task_key" not in columns:
                     db.execute("ALTER TABLE outbox ADD COLUMN task_key TEXT")
+                issue_columns = {row["name"] for row in db.execute("PRAGMA table_info(issues)")}
+                if "event_turn" not in issue_columns:
+                    db.execute("ALTER TABLE issues ADD COLUMN event_turn INTEGER NOT NULL DEFAULT 0")
+                    db.execute("ALTER TABLE issues ADD COLUMN event_attempt INTEGER NOT NULL DEFAULT 0")
+                    # Recover the ordering of the state saved by earlier versions.
+                    for row in db.execute("""
+                        SELECT i.number, i.recorded_at, e.payload
+                        FROM events e JOIN issues i ON i.number=e.issue AND i.state=e.outcome
+                        WHERE i.state IN ('started', 'failed', 'rejected')
+                        ORDER BY e.rowid DESC
+                    """):
+                        event = json.loads(row["payload"])
+                        if event["recorded_at"] == row["recorded_at"]:
+                            db.execute(
+                                """UPDATE issues SET event_turn=?, event_attempt=?
+                                   WHERE number=? AND event_turn=0""",
+                                (event["turn"], event["attempt"], row["number"]),
+                            )
                 fresh = db.execute(
                     "INSERT OR IGNORE INTO settings VALUES ('identity', ?)", (identity,),
                 ).rowcount
@@ -269,6 +287,15 @@ class Workflow:
         ))
         return db.execute("SELECT * FROM issues WHERE number=?", (number,)).fetchone()
 
+    def _record_issue_event(self, db, event, state, artifact=None):
+        snapshot = json.dumps(asdict(artifact)) if artifact is not None else None
+        db.execute(
+            """UPDATE issues SET state=?, artifact=?, recorded_at=?, event_turn=?, event_attempt=?
+               WHERE number=?""",
+            (state, snapshot, event["recorded_at"], event["turn"], event["attempt"],
+             event["issue_number"]),
+        )
+
     def _event(self, db, row):
         start = time.monotonic()
         event = json.loads(row["payload"])
@@ -280,10 +307,14 @@ class Workflow:
         state = event["status"]
         outcome = "ignored"
         verified = None
-        changed = False
         diagnosis = None
         if issue and issue["kind"] == event["artifact_type"] and issue["state"] != "verified":
-            if state == "completed":
+            incoming = (event["turn"], event["attempt"], state != "started", event["recorded_at"])
+            current = (issue["event_turn"], issue["event_attempt"],
+                       issue["state"] != "started", issue["recorded_at"])
+            if incoming < current:
+                outcome = "stale"
+            elif state == "completed":
                 verify_start = time.monotonic()
                 try:
                     verified = self.gitea.verify(
@@ -298,6 +329,13 @@ class Workflow:
                         "duration_ms": elapsed_ms(verify_start),
                     })
                 except Exception as exc:
+                    if isinstance(exc, Retryable):
+                        # Fence off older attempts while this completion waits for verification.
+                        with db:
+                            self._record_issue_event(db, event, "verifying")
+                        if issue["state"] != "verifying":
+                            self._log_reduce_progress(db, issue["root"], issue["kind"],
+                                                      event_id=fields["event_id"], issue=row["issue"])
                     LOG.warning("artifact_verification", extra={
                         **fields, "outcome": "error", "error_type": error_type(exc),
                         "duration_ms": elapsed_ms(verify_start),
@@ -313,45 +351,35 @@ class Workflow:
             else:
                 outcome = "started"
         with db:
+            if outcome in ("verified", "failed", "rejected", "started"):
+                self._record_issue_event(db, event, outcome, verified)
             if verified:
-                db.execute(
-                    "UPDATE issues SET state='verified', artifact=?, recorded_at=? WHERE number=?",
-                    (json.dumps(asdict(verified)), event["recorded_at"], issue["number"]),
-                )
                 if issue["kind"] in self._maps:
                     db.execute(
                         "INSERT INTO hooks(id, mode, root, kind, issue) VALUES (?, 'map', ?, ?, ?)",
                         (f"map:{issue['number']}", issue["root"], issue["kind"], issue["number"]),
                     )
                 self._schedule_reduce(db, issue["root"], issue["kind"])
-            elif outcome in ("failed", "rejected", "started"):
-                changed = db.execute(
-                    "UPDATE issues SET state=?, recorded_at=? WHERE number=? AND recorded_at<=?",
-                    (outcome, event["recorded_at"], issue["number"], event["recorded_at"]),
-                ).rowcount
             db.execute("UPDATE events SET outcome=?, last_error=? WHERE id=?",
                        (outcome, diagnosis, row["id"]))
-        if outcome == "ignored":
-            if not issue:
+        if outcome in ("ignored", "stale"):
+            if outcome == "stale":
+                reason = "stale_event"
+            elif not issue:
                 reason = "out_of_scope"
             elif issue["kind"] != event["artifact_type"]:
                 reason = "artifact_type_mismatch"
             else:
                 reason = "already_verified"
             LOG.debug("event_processed", extra={
-                **fields, "outcome": outcome, "reason": reason, "duration_ms": elapsed_ms(start),
+                **fields, "outcome": "ignored", "reason": reason, "duration_ms": elapsed_ms(start),
             })
-        elif verified or changed:
+        else:
             LOG.log(logging.WARNING if outcome == "failed" else logging.INFO, "event_processed",
                     extra={**fields, "event_status": state, "outcome": outcome,
                            "duration_ms": elapsed_ms(start)})
             self._log_reduce_progress(db, issue["root"], issue["kind"],
                                       event_id=fields["event_id"], issue=row["issue"])
-        else:
-            LOG.debug("event_processed", extra={
-                **fields, "outcome": "ignored", "reason": "stale_event",
-                "duration_ms": elapsed_ms(start),
-            })
         if verified and verified._verified_files:
             self._recent_artifacts[verified] = verified._verified_files
             if len(self._recent_artifacts) > 4:
@@ -381,14 +409,18 @@ class Workflow:
                       COUNT(CASE WHEN i.state='failed' THEN 1 END) AS failed,
                       COUNT(CASE WHEN i.state='rejected' THEN 1 END) AS rejected,
                       COUNT(CASE WHEN o.number IS NULL THEN 1 END) AS pending_issues,
-                      COUNT(CASE WHEN i.state IN ('waiting', 'started') THEN 1 END)
+                      COUNT(CASE WHEN i.state IN ('waiting', 'started', 'verifying') THEN 1 END)
                           AS waiting_artifacts
                FROM outbox o LEFT JOIN issues i ON i.number=o.number
                WHERE o.root=? AND o.kind=?""",
             (root, kind),
         ).fetchone()
         if counts["total"]:
-            outcome = "ready" if counts["completed"] == counts["total"] else "waiting"
+            outcome = "waiting"
+            if counts["completed"] == counts["total"]:
+                outcome = "ready"
+            elif counts["failed"] or counts["rejected"]:
+                outcome = "blocked"
             LOG.info("reduce_progress", extra=self._log_fields(
                 root=root, artifact_type=kind, outcome=outcome, **dict(counts), **fields,
             ))

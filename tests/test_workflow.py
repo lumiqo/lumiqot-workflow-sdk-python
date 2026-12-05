@@ -17,9 +17,10 @@ import nats
 from nats.aio.msg import Msg
 
 from lumiqot_workflow import Artifact, Gitea, Task, Workflow
-from lumiqot_workflow.model import PREFIX, Rejected, Retryable
+from lumiqot_workflow.model import PREFIX, Rejected, Retryable, utc_time
 from lumiqot_workflow.services import fetch_commit
 from lumiqot_workflow.transport import bind
+from lumiqot_workflow.workflow import SCHEMA
 
 DEFINITION = """version: 1
 name: report
@@ -185,7 +186,8 @@ class WorkflowTests(unittest.TestCase):
         recovery, = records("workflow_recovered")
         self.assertEqual((recovery.pending_issues, recovery.unconfirmed_issues), (2, 1))
         progress = records("reduce_progress")
-        self.assertTrue(any(r.completed == 1 and r.failed == 1 for r in progress))
+        self.assertTrue(any(r.completed == 1 and r.failed == 1 and r.outcome == "blocked"
+                            for r in progress))
         self.assertTrue(any(r.completed == 1 and r.rejected == 1 for r in progress))
         self.assertEqual((progress[-1].completed, progress[-1].total, progress[-1].outcome),
                          (2, 2, "ready"))
@@ -195,6 +197,73 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual({r.outcome for r in records("artifact_verification")}, {"verified", "rejected"})
         self.assertTrue(all(r.levelname == "DEBUG" for r in records("event_duplicate")))
         self.assertTrue(records("event_duplicate"))
+
+    def test_attempt_order_survives_restart(self):
+        failed = envelope(10, "plan", "failure", "failed")
+        failed.update(turn=2, attempt=2)
+        self.receive(failed)
+        self.step()
+        self.db.close()
+        self.db = self.workflow._open()
+
+        old_completion = dict(envelope(10, "plan", "old-completion"), turn=2, attempt=1,
+                              timestamp=stamp(30))
+        old_failure = dict(envelope(10, "plan", "old-failure", "failed"), turn=1, attempt=9,
+                           timestamp=stamp(30))
+        late_start = dict(envelope(10, "plan", "late-start", "started"), turn=2, attempt=2,
+                          timestamp=stamp(30))
+        for event in (old_completion, old_failure, late_start):
+            self.receive(event)
+            self.step()
+        self.assertEqual(self.map_calls, [])
+        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "failed")
+        self.assertEqual(self.db.execute(
+            "SELECT COUNT(*) FROM events WHERE outcome='stale'").fetchone()[0], 3)
+
+        retry = dict(envelope(10, "plan", "retry", "started"), turn=3, timestamp=stamp(2))
+        self.receive(retry)
+        self.step()
+        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "started")
+        self.receive(dict(envelope(10, "plan", "success"), turn=3, timestamp=stamp(3)))
+        self.step()
+        self.assertEqual(len(self.map_calls), 1)
+        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "verified")
+
+    def test_legacy_failed_issue_keeps_attempt_order_after_upgrade(self):
+        self.db.close()
+        self.workflow.database.unlink()
+        failed = dict(envelope(10, "plan", "legacy-failure", "failed"), turn=2, attempt=3)
+        failed["recorded_at"] = utc_time(failed["timestamp"])
+        with closing(sqlite3.connect(self.workflow.database)) as legacy, legacy:
+            legacy.executescript(SCHEMA)
+            legacy.execute(
+                "INSERT INTO issues(number, root, kind, state, recorded_at) VALUES (10, 10, 'plan', 'failed', ?)",
+                (failed["recorded_at"],),
+            )
+            legacy.execute(
+                "INSERT INTO events(id, issue, payload, outcome) VALUES (?, 10, ?, 'failed')",
+                (failed["event_id"], json.dumps(failed)),
+            )
+        self.db = self.workflow._open()
+        self.receive(dict(envelope(10, "plan", "old"), turn=2, attempt=2, timestamp=stamp(30)))
+        self.step()
+        saved = self.db.execute("SELECT state, event_turn, event_attempt FROM issues").fetchone()
+        self.assertEqual(tuple(saved), ("failed", 2, 3))
+        self.assertEqual(self.map_calls, [])
+
+    def test_completion_waiting_for_verification_fences_older_attempt(self):
+        current = dict(envelope(10, "plan", "current"), attempt=2)
+        self.receive(current)
+        with patch.object(Gitea, "verify", side_effect=Retryable("temporary fetch error")):
+            self.step()
+        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "verifying")
+        self.receive(envelope(10, "plan", "old"))
+        self.step()
+        self.assertEqual(self.map_calls, [])
+        with self.db:
+            self.db.execute("UPDATE events SET retry_at=0 WHERE id='current'")
+        self.step()
+        self.assertEqual(len(self.map_calls), 1)
 
     def test_logs_never_include_exception_messages_payloads_or_unsafe_event_ids(self):
         secret = "https://user:credential@example.invalid/object"

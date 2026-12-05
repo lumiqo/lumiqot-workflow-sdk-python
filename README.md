@@ -240,9 +240,20 @@ The consumer ACKs scoped events only after persisting them in the SQLite
 inbox, keyed by event ID. Unrelated and malformed messages are discarded.
 SQLite then drives verification, hook execution, and Issue creation
 independently. Every planned member, including an Issue with no number yet,
-blocks the reducer until verified. A failed Worker event or rejected artifact
-never qualifies for reduce. A later successful event can recover a failed
-task. An already verified Issue is terminal for the SDK.
+blocks the reducer until verified. The SDK saves a Worker `failed` event and
+marks the matching Issue as failed. A failed Issue or rejected artifact
+blocks reduce. `reduce_progress` reports `blocked` while any member is failed
+or rejected, `waiting` while the batch is still collecting, and `ready` once all
+artifacts are verified. These states do not trigger Issue retries.
+
+Before verification, the SDK orders observed events by `turn` and then
+`attempt`. A delayed `started` cannot replace a terminal state from the same
+attempt. Terminal events within an attempt are compared by recorded time.
+A completion awaiting verification also prevents an older attempt from
+qualifying for reduce.
+A new attempt can resume waiting, and a recovered completion can satisfy the
+batch after artifact verification. An already verified Issue is terminal for
+the SDK.
 
 The SDK records a stable marker and the authenticated actor before attempting
 a POST. On restart it looks for that marker and actor in open and closed
