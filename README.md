@@ -163,6 +163,77 @@ before commit may run again. Any external effects performed directly by a hook
 must be idempotent. Task text and artifact references are stored in SQLite and
 posted to Gitea, so keep credentials out of them.
 
+## Logging
+
+The SDK uses Python's standard logging hierarchy under `lumiqot_workflow`.
+Configure levels, handlers and formatting in your daemon entry point before
+calling `workflow.run()`. This example sends one JSON record per line to stderr
+and works with systemd's journal. Use `logging.DEBUG` on the SDK logger to see
+filtered deliveries, duplicates and confirmed ACKs.
+
+```python
+import json
+import logging
+
+
+class WorkflowFormatter(logging.Formatter):
+    def format(self, record):
+        fields = (
+            "workflow_id", "repo", "root", "parent", "issue", "artifact_type",
+            "event_id", "event_status", "task_key", "task_id", "hook_mode",
+            "stream", "operation", "outcome", "reason", "error_type", "will_retry",
+            "duration_ms", "total", "completed", "failed", "rejected",
+            "pending_issues", "waiting_artifacts", "pending_events",
+            "pending_hooks", "unconfirmed_issues",
+        )
+        return json.dumps({
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+            **{key: getattr(record, key) for key in fields if hasattr(record, key)},
+        })
+
+
+handler = logging.StreamHandler()
+handler.setFormatter(WorkflowFormatter())
+sdk_logger = logging.getLogger("lumiqot_workflow")
+sdk_logger.addHandler(handler)
+sdk_logger.setLevel(logging.INFO)
+sdk_logger.propagate = False
+```
+
+At INFO, follow `root_accepted`, `artifact_verification`, `hook_started`,
+`hook_finished`, `fanout_planned`, `fanout_issue_confirmed`, `event_processed`
+and `workflow_recovered`. `reduce_progress` reports verified artifacts as
+`completed` out of `total`, with counts for pending Issue creation, waiting
+artifacts, failed Issues and rejected artifacts. WARNING and ERROR records
+include retry or failure outcomes and an exception category. For example,
+`post_unconfirmed` means the outbox is awaiting Issue reconciliation.
+The `task_id` correlates dispatch attempts with their final result, including
+older outbox entries whose `task_key` is unavailable. Event IDs outside the
+SDK's identifier syntax are represented by a SHA-256 digest. SDK log records
+carry only correlation and status fields. Exception messages and tracebacks
+are excluded from these records.
+
+The service can capture the daemon's stderr with these systemd settings.
+
+```ini
+[Service]
+StandardOutput=journal
+StandardError=journal
+```
+
+Replace `example-workflow.service` with the service's unit name.
+
+```sh
+journalctl --user -u example-workflow.service -f -o cat
+journalctl --user -u example-workflow.service --since today -o cat |
+  jq -R 'fromjson? | select(.message == "reduce_progress" or .level == "WARNING" or .level == "ERROR")'
+```
+
+For a system service, omit `--user`. The SDK's log level is in the JSON
+`level` field in this example.
+
 ## Recovery
 
 The consumer ACKs scoped events only after persisting them in the SQLite

@@ -11,6 +11,7 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
+from ._logging import elapsed_ms, error_type, event_id
 from .model import (
     ARTIFACT_TYPE, KEY, Artifact, Rejected, Retryable, Task,
     decode_event, relative_path, utc_time,
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS plans (
 CREATE TABLE IF NOT EXISTS outbox (
     marker TEXT PRIMARY KEY, root INTEGER NOT NULL, parent INTEGER NOT NULL,
     kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, actor INTEGER,
-    number INTEGER UNIQUE, retry_at REAL NOT NULL DEFAULT 0, last_error TEXT
+    number INTEGER UNIQUE, retry_at REAL NOT NULL DEFAULT 0, last_error TEXT, task_key TEXT
 );
 CREATE TABLE IF NOT EXISTS hooks (
     id TEXT PRIMARY KEY, mode TEXT NOT NULL, root INTEGER NOT NULL,
@@ -60,6 +61,7 @@ class Context:
         self._workflow = workflow
         self._db = db
         self._hook = hook["id"]
+        self._plans = []
 
     def create_issues(self, artifact_type: str, tasks, *, inputs=None) -> None:
         """Queue a complete, nonempty batch. By default all hook artifacts are inputs."""
@@ -109,9 +111,12 @@ class Context:
                     f"Workflow root #{self.root}, parent #{self.parent}.\n\n"
                     f"Verified inputs:\n{references}\n\n{marker}\n")
             self._db.execute(
-                "INSERT INTO outbox(marker, root, parent, kind, title, body) VALUES (?, ?, ?, ?, ?, ?)",
-                (marker, self.root, self.parent, artifact_type, task.title, body),
+                """INSERT INTO outbox(marker, root, parent, kind, title, body, task_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (marker, self.root, self.parent, artifact_type, task.title, body, task.key),
             )
+
+        self._plans.append((artifact_type, len(tasks)))
 
 
 class Workflow:
@@ -141,6 +146,9 @@ class Workflow:
         self._maps = {}
         self._reduces = {}
         self._recent_artifacts = OrderedDict()
+
+    def _log_fields(self, **fields):
+        return {"workflow_id": self.name, "repo": self.gitea.worker_repository, **fields}
 
     @property
     def root_marker(self):
@@ -184,10 +192,26 @@ class Workflow:
                           maps=sorted(self._maps), reduces=sorted(self._reduces))
             identity = json.dumps(config, sort_keys=True)
             with db:
-                db.execute("INSERT OR IGNORE INTO settings VALUES ('identity', ?)", (identity,))
+                db.execute("BEGIN IMMEDIATE")
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}
+                if "task_key" not in columns:
+                    db.execute("ALTER TABLE outbox ADD COLUMN task_key TEXT")
+                fresh = db.execute(
+                    "INSERT OR IGNORE INTO settings VALUES ('identity', ?)", (identity,),
+                ).rowcount
                 db.execute("INSERT OR IGNORE INTO settings VALUES ('since', ?)", (str(time.time()),))
                 if db.execute("SELECT value FROM settings WHERE key='identity'").fetchone()[0] != identity:
                     raise ValueError("workflow configuration differs from its database")
+            if not fresh and LOG.isEnabledFor(logging.INFO):
+                pending = db.execute(
+                    """SELECT
+                       (SELECT COUNT(*) FROM events WHERE outcome IS NULL) AS pending_events,
+                       (SELECT COUNT(*) FROM hooks WHERE done=0) AS pending_hooks,
+                       (SELECT COUNT(*) FROM outbox WHERE number IS NULL) AS pending_issues,
+                       (SELECT COUNT(*) FROM outbox WHERE number IS NULL AND actor IS NOT NULL)
+                           AS unconfirmed_issues"""
+                ).fetchone()
+                LOG.info("workflow_recovered", extra=self._log_fields(**dict(pending)))
         except BaseException:
             db.close()
             raise
@@ -195,10 +219,18 @@ class Workflow:
 
     def _receive(self, db, subject, payload):
         event = decode_event(subject, payload, "gitea", self.gitea.worker_repository)
-        if event is not None:
-            with db:
-                db.execute("INSERT OR IGNORE INTO events(id, issue, payload) VALUES (?, ?, ?)",
-                           (event["event_id"], event["issue_number"], json.dumps(event)))
+        if event is None:
+            LOG.debug("event_filtered", extra=self._log_fields(reason="invalid_or_out_of_scope"))
+            return self._log_fields()
+        fields = self._log_fields(event_id=event_id(event["event_id"]),
+                                  issue=event["issue_number"], artifact_type=event["artifact_type"])
+        with db:
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO events(id, issue, payload) VALUES (?, ?, ?)",
+                (event["event_id"], event["issue_number"], json.dumps(event)),
+            ).rowcount
+        LOG.debug("event_received" if inserted else "event_duplicate", extra=fields)
+        return fields
 
     def _issue(self, db, event):
         number = event["issue_number"]
@@ -232,17 +264,27 @@ class Workflow:
             return None
         with db:
             db.execute("INSERT INTO issues(number, root, kind) VALUES (?, ?, ?)", (number, number, kind))
+        LOG.info("root_accepted", extra=self._log_fields(
+            root=number, issue=number, artifact_type=kind, event_id=event_id(event["event_id"]),
+        ))
         return db.execute("SELECT * FROM issues WHERE number=?", (number,)).fetchone()
 
     def _event(self, db, row):
+        start = time.monotonic()
         event = json.loads(row["payload"])
         issue = self._issue(db, event)
+        fields = self._log_fields(
+            event_id=event_id(row["id"]), issue=row["issue"], artifact_type=event["artifact_type"],
+            root=issue["root"] if issue else None, parent=issue["parent"] if issue else None,
+        )
         state = event["status"]
         outcome = "ignored"
         verified = None
+        changed = False
         diagnosis = None
         if issue and issue["kind"] == event["artifact_type"] and issue["state"] != "verified":
             if state == "completed":
+                verify_start = time.monotonic()
                 try:
                     verified = self.gitea.verify(
                         issue["number"], issue["kind"], event["artifact_commit"],
@@ -251,8 +293,21 @@ class Workflow:
                 except Rejected as exc:
                     outcome = "rejected"
                     diagnosis = str(exc)
+                    LOG.warning("artifact_verification", extra={
+                        **fields, "outcome": outcome, "error_type": error_type(exc),
+                        "duration_ms": elapsed_ms(verify_start),
+                    })
+                except Exception as exc:
+                    LOG.warning("artifact_verification", extra={
+                        **fields, "outcome": "error", "error_type": error_type(exc),
+                        "duration_ms": elapsed_ms(verify_start),
+                    })
+                    raise
                 else:
                     outcome = "verified"
+                    LOG.info("artifact_verification", extra={
+                        **fields, "outcome": outcome, "duration_ms": elapsed_ms(verify_start),
+                    })
             elif state == "failed":
                 outcome = "failed"
             else:
@@ -270,12 +325,33 @@ class Workflow:
                     )
                 self._schedule_reduce(db, issue["root"], issue["kind"])
             elif outcome in ("failed", "rejected", "started"):
-                db.execute(
+                changed = db.execute(
                     "UPDATE issues SET state=?, recorded_at=? WHERE number=? AND recorded_at<=?",
                     (outcome, event["recorded_at"], issue["number"], event["recorded_at"]),
-                )
+                ).rowcount
             db.execute("UPDATE events SET outcome=?, last_error=? WHERE id=?",
                        (outcome, diagnosis, row["id"]))
+        if outcome == "ignored":
+            if not issue:
+                reason = "out_of_scope"
+            elif issue["kind"] != event["artifact_type"]:
+                reason = "artifact_type_mismatch"
+            else:
+                reason = "already_verified"
+            LOG.debug("event_processed", extra={
+                **fields, "outcome": outcome, "reason": reason, "duration_ms": elapsed_ms(start),
+            })
+        elif verified or changed:
+            LOG.log(logging.WARNING if outcome == "failed" else logging.INFO, "event_processed",
+                    extra={**fields, "event_status": state, "outcome": outcome,
+                           "duration_ms": elapsed_ms(start)})
+            self._log_reduce_progress(db, issue["root"], issue["kind"],
+                                      event_id=fields["event_id"], issue=row["issue"])
+        else:
+            LOG.debug("event_processed", extra={
+                **fields, "outcome": "ignored", "reason": "stale_event",
+                "duration_ms": elapsed_ms(start),
+            })
         if verified and verified._verified_files:
             self._recent_artifacts[verified] = verified._verified_files
             if len(self._recent_artifacts) > 4:
@@ -295,6 +371,27 @@ class Workflow:
                 "INSERT OR IGNORE INTO hooks(id, mode, root, kind) VALUES (?, 'reduce', ?, ?)",
                 (f"reduce:{root}:{kind}", root, kind),
             )
+
+    def _log_reduce_progress(self, db, root, kind, **fields):
+        if kind not in self._reduces or not LOG.isEnabledFor(logging.INFO):
+            return
+        counts = db.execute(
+            """SELECT COUNT(*) AS total,
+                      COUNT(CASE WHEN i.state='verified' THEN 1 END) AS completed,
+                      COUNT(CASE WHEN i.state='failed' THEN 1 END) AS failed,
+                      COUNT(CASE WHEN i.state='rejected' THEN 1 END) AS rejected,
+                      COUNT(CASE WHEN o.number IS NULL THEN 1 END) AS pending_issues,
+                      COUNT(CASE WHEN i.state IN ('waiting', 'started') THEN 1 END)
+                          AS waiting_artifacts
+               FROM outbox o LEFT JOIN issues i ON i.number=o.number
+               WHERE o.root=? AND o.kind=?""",
+            (root, kind),
+        ).fetchone()
+        if counts["total"]:
+            outcome = "ready" if counts["completed"] == counts["total"] else "waiting"
+            LOG.info("reduce_progress", extra=self._log_fields(
+                root=root, artifact_type=kind, outcome=outcome, **dict(counts), **fields,
+            ))
 
     def _hook(self, db, hook):
         kind = hook["kind"]
@@ -333,12 +430,25 @@ class Workflow:
                 context._db = None
             db.execute("UPDATE hooks SET done=1, last_error=NULL WHERE id=?", (hook["id"],))
 
+        for child_kind, count in context._plans:
+            LOG.info("fanout_planned", extra=self._log_fields(
+                root=context.root, parent=context.parent, artifact_type=child_kind, total=count,
+            ))
+            self._log_reduce_progress(db, context.root, child_kind, parent=context.parent)
+
+    def _outbox_fields(self, row):
+        task_id = row["marker"].removeprefix("<!-- lumiqot-workflow:").removesuffix(" -->")
+        return self._log_fields(root=row["root"], parent=row["parent"], artifact_type=row["kind"],
+                                task_key=row["task_key"], task_id=task_id)
+
     def _dispatch(self, db, row):
+        start = time.monotonic()
         actor = self.gitea.actor()
         marker = row["marker"]
         if row["actor"] is not None and row["actor"] != actor:
             raise Retryable("Gitea actor differs from recorded POST actor")
         number = self.gitea.matching_issues(marker, actor)
+        reconciled = number is not None
         if number is None:
             if row["actor"] is not None:
                 raise Retryable("Issue POST is unconfirmed; reconciliation required")
@@ -358,6 +468,12 @@ class Workflow:
             db.execute("INSERT INTO issues(number, root, parent, kind) VALUES (?, ?, ?, ?)",
                        (number, row["root"], row["parent"], row["kind"]))
 
+        LOG.info("fanout_issue_confirmed", extra={
+            **self._outbox_fields(row), "issue": number,
+            "outcome": "reconciled" if reconciled else "created", "duration_ms": elapsed_ms(start),
+        })
+        self._log_reduce_progress(db, row["root"], row["kind"], parent=row["parent"], issue=number)
+
     def _step(self, db):
         for table, key, condition, method in (
             ("outbox", "marker", "number IS NULL", self._dispatch),
@@ -369,33 +485,85 @@ class Workflow:
                 (time.time(),),
             ).fetchall()
             for row in rows:
-                try:
-                    method(db, row)
-                except Exception as exc:
-                    if isinstance(exc, sqlite3.Error) or (table != "hooks" and
-                            not isinstance(exc, (Retryable, Rejected))):
-                        raise
-                    # Adapter errors are fixed strings. User hook errors may contain secrets.
-                    error = str(exc) if table != "hooks" else "hook raised an exception"
-                    if row["last_error"] != error:
-                        LOG.warning("%s: %s", table, error)
-                    with db:
-                        db.execute(f"UPDATE {table} SET retry_at=?, last_error=? WHERE {key}=?",
-                                   (time.time() + 15, error, row[key]))
+                self._process(db, table, key, method, row)
+
+    def _process(self, db, table, key, method, row):
+        start = time.monotonic()
+        try:
+            if table == "hooks":
+                LOG.info("hook_started", extra=self._hook_fields(row))
+            method(db, row)
+        except Exception as exc:
+            retry = not isinstance(exc, sqlite3.Error) and (
+                table == "hooks" or isinstance(exc, (Retryable, Rejected))
+            )
+            outcome = "retry" if retry else "failed"
+            if table == "outbox":
+                fields = self._outbox_fields(row)
+                # The actor is persisted before POST. A missing number may mean the POST succeeded.
+                if not isinstance(exc, sqlite3.Error):
+                    saved = db.execute("SELECT actor, number FROM outbox WHERE marker=?",
+                                       (row["marker"],)).fetchone()
+                    if saved["actor"] is not None and saved["number"] is None:
+                        outcome = "post_unconfirmed"
+                message = "fanout_issue_failed"
+            elif table == "events":
+                fields = self._log_fields(event_id=event_id(row["id"]), issue=row["issue"])
+                if retry:
+                    issue = db.execute("SELECT root, parent FROM issues WHERE number=?",
+                                       (row["issue"],)).fetchone()
+                    fields.update(artifact_type=json.loads(row["payload"])["artifact_type"])
+                    if issue:
+                        fields.update(dict(issue))
+                message = "event_processing_failed"
+            else:
+                fields = self._hook_fields(row)
+                message = "hook_finished"
+            # Preserve database diagnostics. Log only classifications, including for adapters.
+            error = str(exc) if retry and table != "hooks" else "hook raised an exception"
+            if not retry or table == "hooks" or row["last_error"] != error:
+                LOG.log(logging.WARNING if retry else logging.ERROR, message,
+                        extra={**fields, "outcome": outcome, "error_type": error_type(exc),
+                               "duration_ms": elapsed_ms(start), "will_retry": retry})
+            if not retry:
+                raise
+            with db:
+                db.execute(f"UPDATE {table} SET retry_at=?, last_error=? WHERE {key}=?",
+                           (time.time() + 15, error, row[key]))
+        else:
+            if table == "hooks":
+                LOG.info("hook_finished", extra={
+                    **self._hook_fields(row), "outcome": "completed", "duration_ms": elapsed_ms(start),
+                })
+
+    def _hook_fields(self, hook):
+        return self._log_fields(root=hook["root"], issue=hook["issue"],
+                                parent=hook["issue"] if hook["mode"] == "map" else hook["root"],
+                                artifact_type=hook["kind"], hook_mode=hook["mode"])
 
     async def run(self, *, stop: asyncio.Event | None = None) -> None:
         """Bind a durable JetStream consumer and drain the SQLite inbox and outbox."""
         from .transport import serve
 
-        self.database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self.database.with_suffix(self.database.suffix + ".lock").open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("workflow database already in use") from None
-            db = self._open()
-            try:
-                await serve(self, db, stop)
-            finally:
-                self._recent_artifacts.clear()
-                db.close()
+        start = time.monotonic()
+        operation = "lock_database"
+        try:
+            self.database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with self.database.with_suffix(self.database.suffix + ".lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("workflow database already in use") from None
+                operation = "open_database"
+                db = self._open()
+                try:
+                    operation = "serve"
+                    await serve(self, db, stop)
+                finally:
+                    self._recent_artifacts.clear()
+                    db.close()
+        except Exception as exc:
+            LOG.error("workflow_failed", extra=self._log_fields(
+                operation=operation, error_type=error_type(exc), duration_ms=elapsed_ms(start),
+            ))
+            raise

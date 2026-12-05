@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from nats.errors import Error, TimeoutError
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 from nats.js.errors import NotFoundError
 
+from ._logging import elapsed_ms
 from .model import FILTER
 
 LOG = logging.getLogger(__name__)
@@ -72,9 +74,11 @@ def nats_settings():
 
 async def serve(workflow, db, stop):
     url, token = nats_settings()
+    fields = workflow._log_fields(stream=workflow.stream)
+    start = time.monotonic()
 
     async def report_error(_error):
-        LOG.warning("NATS connection error")
+        LOG.warning("nats_connection_error", extra=fields)
 
     try:
         nc = await nats.connect(url, token=token, connect_timeout=3,
@@ -83,21 +87,36 @@ async def serve(workflow, db, stop):
         raise RuntimeError("NATS connection failed") from None
     try:
         sub = await bind(workflow, db, nc.jetstream())
-        LOG.info("JetStream consumer ready")
+        LOG.info("jetstream_consumer_ready", extra={**fields, "duration_ms": elapsed_ms(start)})
         while stop is None or not stop.is_set():
             await _work(workflow, db)
+            delivery_fields = fields
+            operation = "fetch"
             try:
                 messages = await sub.fetch(1, timeout=1)
                 for msg in messages:
-                    workflow._receive(db, msg.subject, msg.data)
+                    delivery_fields = {**fields, **workflow._receive(db, msg.subject, msg.data)}
+                    operation = "ack"
+                    ack_start = time.monotonic()
                     await msg.ack_sync(timeout=5)
+                    LOG.debug("event_acknowledged", extra={
+                        **delivery_fields, "duration_ms": elapsed_ms(ack_start),
+                    })
             except TimeoutError:
                 if nc.is_closed:
                     raise RuntimeError("NATS connection closed") from None
+                if operation == "ack":
+                    LOG.warning("jetstream_delivery_interrupted", extra={
+                        **delivery_fields, "operation": operation, "reason": "timeout",
+                        "duration_ms": elapsed_ms(ack_start), "will_retry": True,
+                    })
             except Error:
                 if nc.is_closed:
                     raise RuntimeError("NATS connection closed") from None
-                LOG.warning("NATS delivery interrupted")
+                LOG.warning("jetstream_delivery_interrupted", extra={
+                    **delivery_fields, "operation": operation, "reason": "nats_error",
+                    "will_retry": True,
+                })
                 await asyncio.sleep(1)
     except Error:
         raise RuntimeError("JetStream operation failed") from None

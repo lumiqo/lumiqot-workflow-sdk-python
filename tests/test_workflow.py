@@ -122,7 +122,7 @@ class WorkflowTests(unittest.TestCase):
         for _ in range(count):
             self.workflow._step(self.db)
 
-    def test_restart_partial_fan_out_failure_and_lost_response(self):
+    def exercise_restart_partial_fanout_and_lost_response(self):
         root = envelope(10, "plan", "root")
         self.receive(root)
         self.receive(root)
@@ -165,6 +165,81 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.reduce_calls), 1)
         self.assertEqual(self.reduce_calls[0][:2], (10, 10))
         self.assertEqual([artifact.issue for artifact in self.reduce_calls[0][2]], [11, 12])
+
+    def test_structured_logs_follow_fanout_and_reduce_through_recovery(self):
+        with self.assertLogs("lumiqot_workflow", "DEBUG") as captured:
+            self.exercise_restart_partial_fanout_and_lost_response()
+
+        def records(message):
+            return [record for record in captured.records if record.msg == message]
+
+        root, = records("root_accepted")
+        self.assertEqual((root.workflow_id, root.repo, root.root, root.event_id, root.artifact_type),
+                         ("workflow-test", "demo.gitea/tasks", 10, "root", "plan"))
+        planned, = records("fanout_planned")
+        self.assertEqual((planned.parent, planned.artifact_type, planned.total), (10, "report", 2))
+        self.assertTrue(any(r.outcome == "post_unconfirmed" and r.task_key == "one" and r.will_retry
+                            for r in records("fanout_issue_failed")))
+        self.assertEqual({(r.issue, r.task_key, r.outcome) for r in records("fanout_issue_confirmed")},
+                         {(11, "one", "reconciled"), (12, "two", "created")})
+        recovery, = records("workflow_recovered")
+        self.assertEqual((recovery.pending_issues, recovery.unconfirmed_issues), (2, 1))
+        progress = records("reduce_progress")
+        self.assertTrue(any(r.completed == 1 and r.failed == 1 for r in progress))
+        self.assertTrue(any(r.completed == 1 and r.rejected == 1 for r in progress))
+        self.assertEqual((progress[-1].completed, progress[-1].total, progress[-1].outcome),
+                         (2, 2, "ready"))
+        self.assertEqual([(r.hook_mode, r.outcome) for r in records("hook_finished")],
+                         [("map", "completed"), ("reduce", "completed")])
+        self.assertTrue(all(r.duration_ms >= 0 for r in records("hook_finished")))
+        self.assertEqual({r.outcome for r in records("artifact_verification")}, {"verified", "rejected"})
+        self.assertTrue(all(r.levelname == "DEBUG" for r in records("event_duplicate")))
+        self.assertTrue(records("event_duplicate"))
+
+    def test_logs_never_include_exception_messages_payloads_or_unsafe_event_ids(self):
+        secret = "https://user:credential@example.invalid/object"
+        event = envelope(10, "plan", secret + "\nforged")
+        event["body"] = "private issue body"
+        event["artifact_commit"]["repository"] = secret
+        callback = self.workflow._maps["plan"]
+
+        def fail(ctx, artifact):
+            callback(ctx, artifact)
+            raise RuntimeError(secret)
+
+        self.workflow._maps["plan"] = fail
+        with self.assertLogs("lumiqot_workflow", "DEBUG") as captured:
+            self.receive(event)
+            self.step()
+        self.assertNotIn(secret, repr([record.__dict__ for record in captured.records]))
+        self.assertNotIn("private issue body", repr([record.__dict__ for record in captured.records]))
+        self.assertTrue(all(record.exc_info is None for record in captured.records))
+        receipt = next(record for record in captured.records if record.msg == "event_received")
+        self.assertTrue(receipt.event_id.startswith("sha256:"))
+        failure = next(record for record in captured.records if record.msg == "hook_finished")
+        self.assertEqual((failure.outcome, failure.error_type, failure.will_retry),
+                         ("retry", "RuntimeError", True))
+        self.assertFalse(any(record.msg == "fanout_planned" for record in captured.records))
+
+    def test_existing_outbox_is_recovered_without_task_key(self):
+        self.receive(envelope(10, "plan", "root"))
+        self.step(2)
+        with self.db:
+            self.db.execute("ALTER TABLE outbox DROP COLUMN task_key")
+            self.db.execute("UPDATE outbox SET retry_at=0")
+        self.db.close()
+        self.db = self.workflow._open()
+        with self.assertLogs("lumiqot_workflow", "INFO") as captured:
+            self.step()
+        confirmed = next(record for record in captured.records if record.msg == "fanout_issue_confirmed")
+        self.assertEqual((confirmed.issue, confirmed.outcome, confirmed.task_key),
+                         (11, "reconciled", None))
+        self.assertEqual(len(confirmed.task_id), 64)
+        self.assertEqual(len(self.posts), 1)
+
+    def test_idle_steps_do_not_log(self):
+        with self.assertNoLogs("lumiqot_workflow", "DEBUG"):
+            self.step(5)
 
     def test_reject_external_old_untrusted_and_unmarked_issues(self):
         self.issues[7] = issue(7, f"/ai artifact-type plan\n{self.workflow.root_marker}",
@@ -462,6 +537,7 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
                 10, f"/ai artifact-type plan\n{workflow.root_marker}", 20, stamp(1)
             )),
             patch.object(Msg, "ack_sync", check_saved_before_ack),
+            self.assertLogs("lumiqot_workflow", "DEBUG") as captured,
         ):
             running = asyncio.create_task(workflow.run(stop=stop))
             try:
@@ -475,6 +551,10 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 stop.set()
                 await asyncio.wait_for(running, 5)
+        acknowledgments = [r for r in captured.records if r.msg == "event_acknowledged"]
+        self.assertEqual([(r.levelname, r.event_id, r.issue) for r in acknowledgments],
+                         [("DEBUG", "after-consumer", 10)] * 2)
+        self.assertTrue(any(r.msg == "jetstream_consumer_ready" for r in captured.records))
         db = workflow._open()
         try:
             self.assertEqual([row[0] for row in db.execute("SELECT id FROM events")],
