@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import socket
 import time
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -72,6 +73,16 @@ def nats_settings():
     return url, token
 
 
+
+def notify_systemd_ready():
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+        notifier.sendto(b"READY=1", address)
+
 async def serve(workflow, db, stop):
     url, token = nats_settings()
     fields = workflow._log_fields(stream=workflow.stream)
@@ -87,6 +98,8 @@ async def serve(workflow, db, stop):
         raise RuntimeError("NATS connection failed") from None
     try:
         sub = await bind(workflow, db, nc.jetstream())
+        if workflow._notify_systemd:
+            notify_systemd_ready()
         LOG.info("jetstream_consumer_ready", extra={**fields, "duration_ms": elapsed_ms(start)})
         while stop is None or not stop.is_set():
             await _work(workflow, db)

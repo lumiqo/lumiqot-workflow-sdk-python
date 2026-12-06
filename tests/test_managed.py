@@ -6,15 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import yaml
-
-from lumiqot_workflow import installed_workflow
+from lumiqot_workflow import script_workflow
 
 
-class InstalledWorkflowTest(unittest.TestCase):
+class ScriptWorkflowTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.installation_path = root / "installation.yaml"
+        self.installation_path = root / "registration.json"
         self.worker_config = root / "worker.json"
         self.state = root / "state"
         self.data = root / "managed-gitea"
@@ -23,16 +21,20 @@ class InstalledWorkflowTest(unittest.TestCase):
         self.host = "http://127.0.0.1:4567"
         self.instance = "ab" * 16
         self.tea = self.data / "bin/tea"
+        self.worker = root / "lumiqo-worker"
+        self.workflow_id = "wf-" + "cd" * 16
         self.task_slug = "workflow/w7-review"
         self.sha = "cd" * 20
         self.task = {
-            "provider": "gitea", "host": self.host, "instance_id": self.instance,
-            "name": self.task_slug, "repository_id": 73, "initial_commit": self.sha,
+            "host": self.host, "instance_id": self.instance,
+            "slug": self.task_slug, "repository_id": 73, "initial_commit": self.sha,
             "published": True,
         }
         self.installation = {
-            "version": 1, "id": "w7", "status": "installed",
-            "state_directory": str(self.state), "repositories": {"review": self.task},
+            "version": 1, "name": "w7-review", "workflow_id": self.workflow_id, "status": "installing",
+            "state_directory": str(self.state), "repository": self.task,
+            "worker_path": str(self.worker), "worker_config": str(self.worker_config),
+            "root_types": ["plan"], "root_authors": [9], "artifacts": {"plan": ["plan.md"]},
         }
         self.status = {
             "phase": "ready", "url": self.host, "instance_id": self.instance,
@@ -63,7 +65,7 @@ class InstalledWorkflowTest(unittest.TestCase):
 
     def run_command(self, argv, **kwargs):
         self.commands.append(argv)
-        if argv == ["lumiqot", "run-worker", "-config", str(self.worker_config),
+        if argv == [str(self.worker), "-config", str(self.worker_config),
                     "-mode", "gitea-status"]:
             payload = self.status
         else:
@@ -76,13 +78,10 @@ class InstalledWorkflowTest(unittest.TestCase):
             payload = self.metadata[argv[4][len(prefix):]]
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload).encode())
 
-    def build(self, alias="review", **kwargs):
+    def build(self, **kwargs):
         self.registry_path.write_text(json.dumps({"repositories": self.entries}))
-        self.installation_path.write_text(yaml.safe_dump(self.installation))
-        settings = dict(root_types={"plan"}, root_authors={9}, artifact_paths={"plan": ["plan.md"]},
-                        worker_config=self.worker_config)
-        settings.update(kwargs)
-        return installed_workflow(alias, "review-demo", **settings)
+        self.installation_path.write_text(json.dumps({**self.installation, **kwargs}))
+        return script_workflow()
 
     def test_resolves_and_reuses_installation_identity(self):
         first, second = self.build(), self.build()
@@ -92,28 +91,21 @@ class InstalledWorkflowTest(unittest.TestCase):
         self.assertEqual(first.gitea.artifact_identity, self.entry["name"])
         self.assertEqual(first.gitea.definition_sha, self.sha)
         self.assertEqual(first.name, second.name)
-        self.assertEqual(first.name, "w7-review-demo")
+        self.assertEqual(first.name, self.workflow_id)
         self.assertEqual(first.database, second.database)
-        self.assertEqual(first.database, self.state / "review-demo.sqlite3")
-        self.assertEqual(first.root_marker, "<!-- lumiqot-workflow-root:w7-review-demo -->")
+        self.assertEqual(first.database, self.state / "workflow.sqlite3")
+        self.assertEqual(first.root_marker, f"<!-- lumiqot-workflow-root:{self.workflow_id} -->")
         self.assertEqual(first.root_authors, {9})
         self.assertEqual(first.stream, "LUMIQO_EVENTS")
         self.assertEqual(len(self.commands), 6)
         self.assertFalse(self.state.exists())
 
-    def test_default_worker_config(self):
-        self.worker_config = self.worker_config.parent / ".config/lumiqot/worker.json"
-        self.worker_config.parent.mkdir(parents=True)
-        self.worker_config.write_text("{}")
-        self.env["HOME"] = str(self.worker_config.parents[2])
-        self.assertEqual(self.build(worker_config=None).gitea.host, self.host)
-
     def test_requires_published_task_and_pin(self):
-        with self.assertRaisesRegex(ValueError, "alias is missing"):
-            self.build(alias="unknown")
-        for key, value in (("published", False), ("initial_commit", "main"), ("repository_id", True)):
+        with self.assertRaisesRegex(ValueError, "invalid Workflow registration"):
+            self.build(repository={})
+        for key, value in (("initial_commit", "main"), ("repository_id", True)):
             with self.subTest(key=key), patch.dict(self.task, {key: value}):
-                with self.assertRaisesRegex(ValueError, "published managed Gitea"):
+                with self.assertRaisesRegex(ValueError, "invalid managed Gitea task"):
                     self.build()
         self.assertEqual(self.commands, [])
 
@@ -126,16 +118,14 @@ class InstalledWorkflowTest(unittest.TestCase):
                 self.build()
             self.assertNotIn("synthetic-secret", str(caught.exception))
         with patch.dict(self.env, {"LUMIQOT_WORKFLOW_STATE_DIR": "/other-state"}):
-            with self.assertRaisesRegex(ValueError, "differs from the installation"):
+            with self.assertRaisesRegex(ValueError, "invalid Workflow registration"):
                 self.build()
         self.assertEqual(self.commands, [])
 
-    def test_rejects_duplicate_yaml_alias(self):
-        self.installation_path.write_text(
-            yaml.safe_dump(self.installation) + "repositories: {}\n")
-        with self.assertRaisesRegex(ValueError, "cannot read Workflow installation record"):
-            installed_workflow("review", "review-demo", root_types={"plan"}, root_authors={9},
-                               artifact_paths={"plan": ["plan.md"]}, worker_config=self.worker_config)
+    def test_rejects_duplicate_json_keys(self):
+        self.installation_path.write_text('{"version": 1, "version": 2}')
+        with self.assertRaisesRegex(ValueError, "cannot read Workflow registration"):
+            script_workflow()
 
     def test_rejects_wrong_instance_and_disabled_persistent_local(self):
         with patch.dict(self.status, {"instance_id": "12" * 16}):
@@ -166,7 +156,7 @@ class InstalledWorkflowTest(unittest.TestCase):
 
     def test_validates_root_allowlist_before_repository_calls(self):
         with self.assertRaisesRegex(ValueError, "allowed Gitea author IDs"):
-            self.build(root_authors=set())
+            self.build(root_authors=[])
         self.assertEqual(len(self.commands), 1)
 
 

@@ -331,6 +331,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE outcome='ignored'")
                          .fetchone()[0], 4)
 
+    def test_accept_root_created_in_initialization_second(self):
+        since = datetime.now(timezone.utc).replace(microsecond=0)
+        with self.db:
+            self.db.execute("UPDATE settings SET value=? WHERE key='since'",
+                            (str(since.timestamp() + .5),))
+        self.issues[10]["created_at"] = since.isoformat()
+        self.receive(envelope(10, "plan", "same-second", "started"))
+        self.step()
+        self.assertEqual(self.db.execute("SELECT root FROM issues WHERE number=10").fetchone()[0], 10)
+
     def test_plan_rolled_back_with_failing_hook(self):
         callback = self.workflow._maps["plan"]
 
@@ -590,6 +600,11 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
             "integration", database=Path(tmp) / "sdk.db", gitea=config(),
             root_types={"plan"}, root_authors={20}, artifact_paths={"plan": ["plan.md"]},
         )
+        workflow._notify_systemd = True
+        notify = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+        address = str(Path(tmp) / "notify")
+        notify.bind(address)
+        notify.setblocking(False)
         stop = asyncio.Event()
         original_ack = Msg.ack_sync
         test = self
@@ -601,7 +616,7 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
             return await original_ack(msg, **kwargs)
 
         with (
-            patch.dict(os.environ, {"NATS_URL": url, "NATS_TOKEN": token}),
+            patch.dict(os.environ, {"NATS_URL": url, "NATS_TOKEN": token, "NOTIFY_SOCKET": address}),
             patch.object(Gitea, "issue", return_value=issue(
                 10, f"/ai artifact-type plan\n{workflow.root_marker}", 20, stamp(1)
             )),
@@ -610,7 +625,9 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
         ):
             running = asyncio.create_task(workflow.run(stop=stop))
             try:
-                await self.until(lambda: js.consumers_info("LUMIQO_EVENTS"), bool)
+                ready = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(notify, 128), 5)
+                self.assertEqual(ready, b"READY=1")
+                await js.consumer_info("LUMIQO_EVENTS", workflow.name)
                 event = envelope(10, "plan", "after-consumer", "started")
                 data = json.dumps(event).encode()
                 await js.publish(event["type"], data)

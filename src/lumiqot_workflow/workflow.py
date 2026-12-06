@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import time
@@ -143,6 +144,7 @@ class Workflow:
         if (not self.root_types or not self.root_types <= self.paths.keys()
                 or not self.root_authors or any(type(n) is not int or n < 1 for n in self.root_authors)):
             raise ValueError("expected configured root types and allowed Gitea author IDs")
+        self._notify_systemd = False
         self._maps = {}
         self._reduces = {}
         self._recent_artifacts = OrderedDict()
@@ -278,7 +280,9 @@ class Workflow:
             created = utc_time(actual["created_at"])
         except (TypeError, KeyError, ValueError):
             raise Retryable("invalid Gitea Issue timestamp") from None
-        if created < since or created > event["recorded_at"]:
+        # Gitea can truncate created_at to whole seconds. Keep the precise
+        # event cutoff and allow a root created in the initialization second.
+        if created < math.floor(since) or created > event["recorded_at"]:
             return None
         with db:
             db.execute("INSERT INTO issues(number, root, kind) VALUES (?, ?, ?)", (number, number, kind))

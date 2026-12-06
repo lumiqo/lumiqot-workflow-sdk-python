@@ -1,39 +1,34 @@
-"""A root plan starts two review tasks. The complete review batch starts a summary."""
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["lumiqot-workflow @ git+https://github.com/lumiqo/lumiqot-workflow-sdk-python.git@main"]
+# ///
+
+# /// lumiqot
+# name = "report-demo"
+# description = "Verify a report published by the Issue Worker"
+# repositories = []
+# root_types = ["report"]
+# root_authors = [1]
+# [artifacts]
+# report = ["report.md"]
+# ///
 
 import asyncio
 import logging
-import os
 import signal
 
-from lumiqot_workflow import Task, installed_workflow
+from lumiqot_workflow import script_workflow
 
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    workflow = installed_workflow(
-        "review", "review-demo",
-        root_types={"plan"}, root_authors={int(os.environ["ROOT_AUTHOR_ID"])},
-        artifact_paths={"plan": ["plan.md"], "review": ["review.md"], "summary": ["summary.md"]},
-    )
-    logging.info("Root Issue marker: %s", workflow.root_marker)
+    workflow = script_workflow()
 
-    @workflow.on_artifact("plan")
-    def start_reviews(ctx, plan):
-        if not plan.read_text("plan.md").strip():
-            raise ValueError("plan.md must contain a plan")
-        ctx.create_issues("review", [
-            Task("correctness", "Review correctness",
-                 "Review the plan for correctness. Write review.md to the artifact directory."),
-            Task("operations", "Review operations",
-                 "Review operability. Write review.md to the artifact directory."),
-        ], inputs=[plan])
-
-    @workflow.on_all_artifacts("review")
-    def summarize(ctx, reviews):
-        ctx.create_issues("summary", [
-            Task("summary", "Summarize reviews",
-                 "Summarize the verified reviews. Write summary.md to the artifact directory."),
-        ], inputs=reviews)
+    @workflow.on_artifact("report")
+    def verify_report(_context, report):
+        if not report.read_text("report.md").strip():
+            raise ValueError("report.md must contain a report")
+        logging.info("Verified report for Issue #%d at %s", report.issue, report.sha)
 
     async def serve():
         stop = asyncio.Event()
