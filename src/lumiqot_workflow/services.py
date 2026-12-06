@@ -6,6 +6,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+import yaml
+
 from .model import (
     ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, RESULTS_PATH, Artifact,
     Rejected, Retryable, SHA, SLUG, parse_records, relative_path,
@@ -148,18 +150,16 @@ class Gitea:
 
     def check_definition(self):
         with TemporaryDirectory() as tmp:
-            self._definition(Path(tmp), check_head=True)
+            self._check_definition(Path(tmp), check_head=True)
 
-    def _definition(self, root, *, check_head=False):
+    def _check_definition(self, root, *, check_head=False):
         url = self.identity(self.task_repo, self.task_repo_id)
         git = fetch_git(root / "definition.git", url, self.task_branch, self.definition_sha, self.tea)
         path = f".lumiqo/artifacts/{ARTIFACT_KIND}.yaml"
         data = regular_blob(git, self.definition_sha, path)
         if check_head and regular_blob(git, "FETCH_HEAD", path) != data:
             raise Rejected("task branch definition differs from pinned revision")
-        definition = root / "definition.yaml"
-        definition.write_bytes(data)
-        return definition
+        validate_definition(data)
 
     def verify(self, number, commit):
         sha = commit.get("sha", "")
@@ -194,26 +194,46 @@ class Gitea:
                 if blob_size(git, object_id) <= 1024 and git_blob(git, object_id).startswith(LFS_POINTER):
                     raise Rejected("Git LFS pointer requires materialization")
 
-            definition = self._definition(root)
-            output = root / "output"
-            output.mkdir()
-            (output / RESULTS_PATH).write_bytes(content)
-            result = command(
-                ["artifact-collector", "scan", str(output), "--definition", str(definition), "--json"],
-                accept=(0, 1),
-            )
-            if result.returncode != 0:
-                raise Rejected("collector rejected results.jsonl")
-            report = json_output(result)
-            if not isinstance(report, dict):
-                raise Rejected("invalid collector response")
-            files = report.get("files")
-            if (report.get("valid") is not True or report.get("name") != ARTIFACT_KIND
-                    or not isinstance(files, list) or len(files) != 1
-                    or not isinstance(files[0], dict) or files[0].get("valid") is not True
-                    or files[0].get("path") != RESULTS_PATH):
-                raise Rejected("collector did not confirm results.jsonl")
+            self._check_definition(root)
         return results
+
+
+class _DefinitionLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode) and any(
+            key.tag != "tag:yaml.org,2002:str" for key, _ in node.value
+        ):
+            raise yaml.YAMLError("definition keys must be strings")
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise yaml.YAMLError("duplicate definition keys")
+        return mapping
+
+
+def validate_definition(data):
+    # The installer provisions one common definition for every SDK task.
+    # Reject custom constraints instead of silently ignoring them.
+    expected = {
+        "version": 1,
+        "name": ARTIFACT_KIND,
+        "artifacts": {
+            ARTIFACT_KIND: {
+                "suffixes": [RESULTS_PATH], "min_count": 1, "max_count": 1, "schema": {},
+            },
+        },
+    }
+    try:
+        definition = yaml.load(data, Loader=_DefinitionLoader)
+    except (yaml.YAMLError, ValueError, RecursionError):
+        raise Rejected("invalid workflow artifact definition") from None
+    if isinstance(definition, dict):
+        description = definition.pop("description", "")
+        if (isinstance(description, str) and definition == expected
+                and type(definition["version"]) is int):
+            artifact_type = definition["artifacts"][ARTIFACT_KIND]
+            if type(artifact_type["min_count"]) is int and type(artifact_type["max_count"]) is int:
+                return
+    raise Rejected("unsupported workflow artifact definition")
 
 
 def issue_lines(issue):

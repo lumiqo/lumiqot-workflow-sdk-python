@@ -19,8 +19,10 @@ import nats
 from nats.aio.msg import Msg
 
 from lumiqot_workflow import Artifact, agent, parallel, workflow
-from lumiqot_workflow.model import ARTIFACT_KIND, PREFIX, Rejected, Retryable, parse_records
-from lumiqot_workflow.services import Gitea
+from lumiqot_workflow.model import (
+    ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, PREFIX, Rejected, Retryable, parse_records,
+)
+from lumiqot_workflow.services import Gitea, validate_definition
 from lumiqot_workflow.transport import bind
 from lumiqot_workflow.workflow import DIRECTIVE, Runtime, _Run, result_from_json
 
@@ -86,6 +88,18 @@ class RecordTests(unittest.TestCase):
                 parse_records(data, artifact(7), {"files/a.png", "files/../escape", "/etc/passwd"})
 
 
+class DefinitionTests(unittest.TestCase):
+    def test_rejects_invalid_or_custom_definition(self):
+        validate_definition(DEFINITION.encode())
+        for data in (DEFINITION.replace("schema: {}", "schema: {type: object}"),
+                     DEFINITION.replace("min_count: 1", "min_count: true"),
+                     DEFINITION.replace("max_count: 1", "max_count: 0"),
+                     DEFINITION.replace("version: 1", "version: 2\nversion: 1"),
+                     "artifacts: [", "artifacts: !!map [1]", ""):
+            with self.subTest(data=data), self.assertRaises(Rejected):
+                validate_definition(data.encode())
+
+
 class GiteaTests(unittest.TestCase):
     def test_authenticated_post_uses_json_stdin(self):
         gitea = config()
@@ -122,9 +136,8 @@ class GiteaTests(unittest.TestCase):
             self.assertEqual(gitea.matching_issues(marker, 30), 42)
 
 
-@unittest.skipUnless(shutil.which("git") and shutil.which("artifact-collector"),
-                     "requires Git and artifact-collector")
-class CollectorTests(unittest.TestCase):
+@unittest.skipUnless(shutil.which("git"), "requires Git")
+class ArtifactTests(unittest.TestCase):
     def git(self, root, *args):
         return subprocess.check_output(["git", "-C", str(root), *args],
                                        stderr=subprocess.PIPE).decode().strip()
@@ -157,13 +170,19 @@ class CollectorTests(unittest.TestCase):
                 "results/43/results.jsonl": "",
                 "results/44/extraresults.jsonl": "{}",
                 "results/45/results.jsonl": "not-json",
+                "results/46/results.jsonl": "0" + " " * MAX_ARTIFACT_READ_BYTES,
+                "results/47/results.jsonl": '{"files":["files/report.md"]}',
+                "results/47/files/report.md": "version https://git-lfs.github.com/spec/v1\n",
+                "results/48/results.jsonl": '{"files":["files/../report.md"]}',
+                "results/49/results.jsonl": '{"files":["files/missing.md"]}',
+                "results/50/results.jsonl": "0" + " " * (MAX_ARTIFACT_READ_BYTES - 1),
             })
             (artifacts / path).write_text('{"name":"new"}')
             self.commit(artifacts)
             gitea = replace(config(), definition_sha=definition)
             commit = {"repository": gitea.artifact_identity, "branch": "main", "sha": sha}
-            with patch.object(Gitea, "identity", side_effect=[str(artifacts), str(definitions)] * 2
-                              + [str(artifacts)] * 3):
+            repositories = {gitea.task_repo: definitions, gitea.artifact_repo: artifacts}
+            with patch.object(Gitea, "identity", side_effect=lambda repo, _id: str(repositories[repo])):
                 result = gitea.verify(42, commit)
                 self.assertEqual(result.artifact.sha, sha)
                 self.assertEqual(result[0]["name"], "old")
@@ -175,11 +194,35 @@ class CollectorTests(unittest.TestCase):
                     gitea.verify(44, commit)
                 with self.assertRaisesRegex(Rejected, "line 1"):
                     gitea.verify(45, commit)
+                for number, error in ((46, "exceeds 8 MiB"), (47, "Git LFS pointer"),
+                                      (48, "line 1"), (49, "line 1")):
+                    with self.subTest(number=number), self.assertRaisesRegex(Rejected, error):
+                        gitea.verify(number, commit)
+                self.assertEqual(gitea.verify(50, commit)[0].value, 0)
                 (artifacts / "results/42/files/report.md").unlink()
                 (artifacts / "results/42/files/report.md").symlink_to("/etc/passwd")
                 bad = self.commit(artifacts)
                 with self.assertRaisesRegex(Rejected, "non-regular"):
                     gitea.verify(42, {**commit, "sha": bad})
+
+    def test_checks_pinned_definition_and_task_branch_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task, artifacts = Path(tmp) / "task", Path(tmp) / "artifact"
+            definition_path = ".lumiqo/artifacts/workflow-results.yaml"
+            valid = self.repository(task, {definition_path: DEFINITION})
+            sha = self.repository(artifacts, {"results/42/results.jsonl": "null"})
+            gitea = replace(config(), definition_sha=valid)
+            commit = {"repository": gitea.artifact_identity, "branch": "main", "sha": sha}
+            repositories = {gitea.task_repo: task, gitea.artifact_repo: artifacts}
+            with patch.object(Gitea, "identity", side_effect=lambda repo, _id: str(repositories[repo])):
+                gitea.check_definition()
+                (task / definition_path).write_text(DEFINITION.replace("schema: {}", "schema: false"))
+                invalid = self.commit(task)
+                with self.assertRaisesRegex(Rejected, "differs from pinned revision"):
+                    gitea.check_definition()
+                self.assertEqual(gitea.verify(42, commit).artifact.sha, sha)
+                with self.assertRaisesRegex(Rejected, "unsupported workflow artifact definition"):
+                    replace(gitea, definition_sha=invalid).verify(42, commit)
 
     def test_rejects_wrong_repository_and_unpublished_sha(self):
         gitea = config()
@@ -403,9 +446,8 @@ def run_fixture(root, mode):
         workflow(fixture_script)()
 
 
-@unittest.skipUnless(shutil.which("nats-server") and shutil.which("git")
-                     and shutil.which("artifact-collector"),
-                     "requires isolated NATS, Git and artifact-collector")
+@unittest.skipUnless(shutil.which("nats-server") and shutil.which("git"),
+                     "requires isolated NATS and Git")
 class RestartTests(unittest.IsolatedAsyncioTestCase):
     async def until(self, predicate):
         async with asyncio.timeout(20):
@@ -415,7 +457,7 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_process_crashes_and_recovers_parallel_workflow(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        git = CollectorTests()
+        git = ArtifactTests()
         revision = git.repository(root / "task", {".lumiqo/artifacts/workflow-results.yaml": DEFINITION})
         git.repository(root / "artifact", {"README": "fake Worker artifact companion"})
         tracker = TrackerFixture(root)

@@ -81,7 +81,10 @@ or symlinks. Keep attachment content in the files themselves. Git LFS
 pointers are rejected as attachments. The SDK reads the verified JSONL
 blob and records attachment references without loading large attachment
 contents in Python. It verifies that the commit belongs to the published
-companion branch and invokes Artifact Collector on the pinned definition.
+companion branch and validates the output in Python. The pinned
+`workflow-results` definition must match the installer's common format,
+which declares one results file and an empty JSON schema. The SDK checks
+that the task branch still uses the pinned definition before dispatch.
 
 ## Restart and recovery
 
@@ -132,7 +135,7 @@ uv run --no-project --with . python -m unittest discover -s tests -v
 ```
 
 The restart test uses an isolated `nats-server`, Git repositories,
-`artifact-collector`, and a persistent Issue tracker fixture. It kills the
+and a persistent Issue tracker fixture. It kills the
 SDK process before POST, after a tracker commit and before response, and
 during a parallel run. The Linux CLI repository tests cover stdin parsing and test installer
 publication against a loopback fixture.
