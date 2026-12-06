@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lumiqot-workflow"
-version = "0.1.0"
-description = "Artifact-driven workflows for Lumiqot"
+version = "2.0.0"
+description = "Imperative workflows for Lumiqot"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["nats-py>=2.14.0,<3"]

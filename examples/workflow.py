@@ -4,40 +4,29 @@
 # ///
 
 # /// lumiqot
-# name = "report-demo"
-# description = "Verify a report published by the Issue Worker"
-# repositories = []
-# root_types = ["report"]
-# root_authors = [1]
-# [artifacts]
-# report = ["report.md"]
+# name = "competitive-research"
+# description = "Compare features of competing products"
 # ///
 
-import asyncio
-import logging
-import signal
-
-from lumiqot_workflow import script_workflow
+from lumiqot_workflow import agent, parallel, workflow
 
 
-def main():
-    logging.basicConfig(level=logging.INFO)
-    workflow = script_workflow()
-
-    @workflow.on_artifact("report")
-    def verify_report(_context, report):
-        if not report.read_text("report.md").strip():
-            raise ValueError("report.md must contain a report")
-        logging.info("Verified report for Issue #%d at %s", report.issue, report.sha)
-
-    async def serve():
-        stop = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop.set)
-        await workflow.run(stop=stop)
-
-    asyncio.run(serve())
+@workflow
+async def main(root):
+    targets = await agent(
+        "Enumerate competing products from the research brief. Write one object with "
+        "a name field per product. Return zero records if no products qualify.",
+        inputs=[root],
+    )
+    findings = await parallel(
+        agent(f"Research the features of {target['name']}. Write one finding per record.", inputs=[target])
+        for target in targets
+    )
+    return await agent(
+        "Compare the products using the findings. If there are no findings, report that. "
+        "Save files/report.md and write one record with a summary and a files array naming the report.",
+        inputs=[root, *findings],
+    )
 
 
 if __name__ == "__main__":

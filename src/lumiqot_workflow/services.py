@@ -6,7 +6,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from .model import MAX_ARTIFACT_READ_BYTES, Artifact, Rejected, Retryable, SHA, SLUG, relative_path
+from .model import (
+    ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, RESULTS_PATH, Artifact,
+    Rejected, Retryable, SHA, SLUG, parse_records, relative_path,
+)
 
 
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\n"
@@ -143,14 +146,14 @@ class Gitea:
             raise Retryable("Issue POST needs reconciliation")
         return number
 
-    def check_definition(self, kind):
+    def check_definition(self):
         with TemporaryDirectory() as tmp:
-            self._definition(Path(tmp), kind, check_head=True)
+            self._definition(Path(tmp), check_head=True)
 
-    def _definition(self, root, kind, *, check_head=False):
+    def _definition(self, root, *, check_head=False):
         url = self.identity(self.task_repo, self.task_repo_id)
-        git = fetch_git(root / "definition.git", url, self.task_branch, self.definition_sha)
-        path = f".lumiqo/artifacts/{kind}.yaml"
+        git = fetch_git(root / "definition.git", url, self.task_branch, self.definition_sha, self.tea)
+        path = f".lumiqo/artifacts/{ARTIFACT_KIND}.yaml"
         data = regular_blob(git, self.definition_sha, path)
         if check_head and regular_blob(git, "FETCH_HEAD", path) != data:
             raise Rejected("task branch definition differs from pinned revision")
@@ -158,84 +161,59 @@ class Gitea:
         definition.write_bytes(data)
         return definition
 
-    def verify(self, number, kind, commit, expected_paths):
+    def verify(self, number, commit):
         sha = commit.get("sha", "")
         if (commit.get("repository") != self.artifact_identity
                 or commit.get("branch") != self.artifact_branch or not SHA.fullmatch(sha)):
             raise Rejected("invalid artifact commit")
         url = self.identity(self.artifact_repo, self.artifact_repo_id)
+        artifact = Artifact(number, self.worker_repository, self.artifact_identity,
+                            self.artifact_branch, sha)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            git = fetch_git(root / "artifact.git", url, self.artifact_branch, sha)
-            definition = self._definition(root, kind)
-            output = root / "output"
-            output.mkdir()
+            git = fetch_git(root / "artifact.git", url, self.artifact_branch, sha, self.tea)
             prefix = f"results/{number}/"
-            cached = {}
-            remaining = MAX_ARTIFACT_READ_BYTES
+            entries = {}
             for mode, object_id, name in tree_entries(git, sha, prefix):
                 if mode not in (b"100644 blob", b"100755 blob") or not name.startswith(prefix):
                     raise Rejected("artifact tree contains a non-regular entry")
                 try:
-                    path = output / relative_path(name.removeprefix(prefix))
+                    relative = str(relative_path(name.removeprefix(prefix)))
                 except ValueError:
                     raise Rejected("invalid artifact path") from None
-                path.parent.mkdir(parents=True, exist_ok=True)
-                content = git_blob(git, object_id)
-                if content.startswith(LFS_POINTER):
+                entries[relative] = object_id
+            if RESULTS_PATH not in entries:
+                raise Rejected("missing results.jsonl")
+            object_id = entries[RESULTS_PATH]
+            if blob_size(git, object_id) > MAX_ARTIFACT_READ_BYTES:
+                raise Rejected("results.jsonl exceeds 8 MiB")
+            content = git_blob(git, object_id)
+            results = parse_records(content, artifact, entries)
+            for name in {name for record in results for name in record.files}:
+                object_id = entries[name]
+                if blob_size(git, object_id) <= 1024 and git_blob(git, object_id).startswith(LFS_POINTER):
                     raise Rejected("Git LFS pointer requires materialization")
-                path.write_bytes(content)
-                relative = name.removeprefix(prefix)
-                if relative in expected_paths and len(content) <= remaining:
-                    cached[relative] = content
-                    remaining -= len(content)
+
+            definition = self._definition(root)
+            output = root / "output"
+            output.mkdir()
+            (output / RESULTS_PATH).write_bytes(content)
             result = command(
                 ["artifact-collector", "scan", str(output), "--definition", str(definition), "--json"],
                 accept=(0, 1),
             )
             if result.returncode != 0:
-                raise Rejected("collector rejected artifact")
+                raise Rejected("collector rejected results.jsonl")
             report = json_output(result)
-            if (not isinstance(report, dict) or report.get("valid") is not True
-                    or report.get("name") != kind or not isinstance(report.get("files"), list)):
-                raise Rejected("collector did not confirm artifact")
-            files = report["files"]
-            if any(not isinstance(file, dict) or file.get("valid") is not True
-                   or not isinstance(file.get("path"), str) for file in files):
-                raise Rejected("collector file validation failed")
-            paths = tuple(sorted(file["path"] for file in files))
-            if paths != expected_paths or any(not (output / path).is_file() for path in paths):
-                raise Rejected("collector paths differ from expected paths")
-        artifact = Artifact(number, kind, self.artifact_identity, self.artifact_branch, sha, paths)
-        object.__setattr__(artifact, "_verified_files", cached)
-        return artifact
-
-    def _artifact_reader(self, artifact, cached, resources):
-        git = None
-
-        def read(path):
-            nonlocal git
-            if path in cached:
-                return cached[path]
-            if git is None:
-                if (artifact.repository != self.artifact_identity
-                        or artifact.branch != self.artifact_branch or not SHA.fullmatch(artifact.sha)
-                        or type(artifact.issue) is not int or artifact.issue < 1):
-                    raise Rejected("invalid recorded artifact commit")
-                url = self.identity(self.artifact_repo, self.artifact_repo_id)
-                root = Path(resources.enter_context(TemporaryDirectory()))
-                git = fetch_commit(root / "artifact.git", url, artifact.sha)
-            filename = f"results/{artifact.issue}/{path}"
-            object_id = regular_blob_id(git, artifact.sha, filename)
-            size = int(command([*git, "cat-file", "-s", object_id]).stdout)
-            if size > MAX_ARTIFACT_READ_BYTES:
-                raise ValueError("artifact file exceeds the 8 MiB read limit")
-            content = git_blob(git, object_id)
-            if content.startswith(LFS_POINTER):
-                raise Rejected("Git LFS pointer requires materialization")
-            return content
-
-        return read
+            if not isinstance(report, dict):
+                raise Rejected("invalid collector response")
+            files = report.get("files")
+            if (report.get("valid") is not True or report.get("name") != ARTIFACT_KIND
+                    or not isinstance(files, list) or len(files) != 1
+                    or not isinstance(files[0], dict) or files[0].get("valid") is not True
+                    or files[0].get("path") != RESULTS_PATH):
+                raise Rejected("collector did not confirm results.jsonl")
+        return results
 
 
 def issue_lines(issue):
@@ -256,9 +234,11 @@ def has_label(issue, name):
     )
 
 
-def init_git(directory):
+def init_git(directory, tea):
     directory.mkdir()
-    git = ["git", "-C", str(directory)]
+    helper = "!" + "'" + tea.replace("'", "'\\''") + "' login helper"
+    git = ["git", "-C", str(directory), "-c", "credential.helper=",
+           "-c", "credential.helper=" + helper]
     command([*git, "init", "--bare", "--quiet"])
     return git
 
@@ -269,17 +249,8 @@ def fetch_ref(git, url, ref):
              url, ref], timeout=60)
 
 
-def fetch_commit(directory, url, sha):
-    git = init_git(directory)
-    fetch_ref(git, url, sha)
-    actual = command([*git, "rev-parse", "--verify", "FETCH_HEAD^{commit}"]).stdout.strip()
-    if actual != sha.encode("ascii"):
-        raise Rejected("fetched commit differs from verified SHA")
-    return git
-
-
-def fetch_git(directory, url, branch, sha):
-    git = init_git(directory)
+def fetch_git(directory, url, branch, sha, tea):
+    git = init_git(directory, tea)
     ref = f"refs/heads/{branch}"
     command([*git, "check-ref-format", ref])
     fetch_ref(git, url, ref)
@@ -301,6 +272,10 @@ def tree_entries(git, sha, path):
             yield mode, object_id.decode("ascii"), filename.decode("utf-8")
         except UnicodeError:
             raise Rejected("non-UTF-8 Git path") from None
+
+
+def blob_size(git, object_id):
+    return int(command([*git, "cat-file", "-s", object_id]).stdout)
 
 
 def git_blob(git, object_id):

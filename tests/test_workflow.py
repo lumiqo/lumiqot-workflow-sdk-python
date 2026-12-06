@@ -2,9 +2,11 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -16,19 +18,20 @@ from unittest.mock import patch
 import nats
 from nats.aio.msg import Msg
 
-from lumiqot_workflow import Artifact, Gitea, Task, Workflow
-from lumiqot_workflow.model import PREFIX, Rejected, Retryable, utc_time
-from lumiqot_workflow.services import fetch_commit
+from lumiqot_workflow import Artifact, agent, parallel, workflow
+from lumiqot_workflow.model import ARTIFACT_KIND, PREFIX, Rejected, Retryable, parse_records
+from lumiqot_workflow.services import Gitea
 from lumiqot_workflow.transport import bind
-from lumiqot_workflow.workflow import SCHEMA
+from lumiqot_workflow.workflow import DIRECTIVE, Runtime, _Run, result_from_json
 
 DEFINITION = """version: 1
-name: report
+name: workflow-results
 artifacts:
-  report:
-    suffixes: [.md]
+  workflow-results:
+    suffixes: [results.jsonl]
     min_count: 1
     max_count: 1
+    schema: {}
 """
 
 
@@ -43,12 +46,12 @@ def stamp(seconds=0):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
-def envelope(number, kind, event_id, state="completed"):
+def envelope(number, event_id, state="completed", *, attempt=1):
     return {
         "version": 1, "event_id": event_id, "job_id": "job",
         "issue_number": number, "provider": "gitea", "repository": "demo.gitea/tasks",
-        "turn": 1, "attempt": 1, "timestamp": stamp(2), "status": state,
-        "type": PREFIX + state, "artifact_type": kind,
+        "turn": 1, "attempt": attempt, "timestamp": stamp(1), "status": state,
+        "type": PREFIX + state, "artifact_type": ARTIFACT_KIND,
         "artifact_commit": {"repository": config().artifact_identity, "branch": "main", "sha": "b" * 40},
     }
 
@@ -58,314 +61,29 @@ def issue(number, body, author, created_at):
             "created_at": created_at, "labels": [{"name": "codex"}]}
 
 
-class WorkflowTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.workflow = Workflow(
-            "workflow-test", database=Path(self.tmp.name) / "state.db",
-            gitea=config(), root_types={"plan"}, root_authors={20},
-            artifact_paths={"plan": ["plan.md"], "report": ["report.md"]},
-        )
-        self.issues = {}
-        self.map_calls = []
-        self.reduce_calls = []
-        self.posts = []
+def artifact(number):
+    gitea = config()
+    return Artifact(number, gitea.worker_repository, gitea.artifact_identity, "main", "b" * 40)
 
-        @self.workflow.on_artifact("plan")
-        def fan_out(ctx, artifact):
-            self.map_calls.append((ctx.root, ctx.parent, artifact))
-            ctx.create_issues("report", [Task("one", "One", "First"),
-                                         Task("two", "Two", "Second")])
 
-        @self.workflow.on_all_artifacts("report")
-        def reduce(ctx, artifacts):
-            self.reduce_calls.append((ctx.root, ctx.parent, artifacts))
+class RecordTests(unittest.TestCase):
+    def test_jsonl_records_and_provenance(self):
+        result = parse_records(b'{"files":["files/a.png"]}\r\n42\nnull', artifact(7), {"files/a.png"})
+        self.assertEqual(len(result), 3)
+        self.assertEqual(result[0].files, ("files/a.png",))
+        self.assertEqual(result[0].artifact.path, "results/7/results.jsonl")
+        self.assertEqual(result[1].line, 2)
+        self.assertEqual(result[1].value, 42)
+        self.assertIsNone(result[2].value)
+        self.assertEqual(len(parse_records(b"", artifact(8), {})), 0)
 
-        self.db = self.workflow._open()
-        self.addCleanup(lambda: self.db.close())
-        self.issues[10] = issue(10, f"/ai artifact-type plan\n{self.workflow.root_marker}",
-                                20, stamp(1))
-        for name, method in {
-            "issue": lambda _self, number: self.issues[number],
-            "verify": self.verify,
-            "actor": lambda _: 30,
-            "matching_issues": self.match,
-            "codex_label": lambda _: 100,
-            "check_definition": lambda _self, kind: None,
-            "create": self.create,
-        }.items():
-            mock = patch.object(Gitea, name, autospec=True, side_effect=method)
-            mock.start()
-            self.addCleanup(mock.stop)
-
-    def verify(self, gitea, number, kind, commit, paths):
-        if "sha" not in commit:
-            raise Rejected("missing artifact SHA")
-        return Artifact(number, kind, gitea.artifact_identity, "main", commit["sha"], paths)
-
-    def match(self, _gitea, marker, actor):
-        return next((number for number, row in self.issues.items()
-                     if row["user"]["id"] == actor and marker in row["body"].splitlines()), None)
-
-    def create(self, _gitea, title, body, label):
-        number = len(self.posts) + 11
-        self.posts.append((title, body, label))
-        self.issues[number] = issue(number, body, 30, stamp())
-        if number == 11:
-            raise Retryable("simulated lost POST response")
-        return number
-
-    def receive(self, event):
-        self.workflow._receive(self.db, event["type"], json.dumps(event).encode())
-
-    def step(self, count=1):
-        for _ in range(count):
-            self.workflow._step(self.db)
-
-    def exercise_restart_partial_fanout_and_lost_response(self):
-        root = envelope(10, "plan", "root")
-        self.receive(root)
-        self.receive(root)
-        self.step()
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2)
-        self.assertEqual(self.posts, [])
-        self.step()
-        self.assertEqual(len(self.posts), 1)
-        self.assertEqual(self.db.execute("SELECT number FROM outbox").fetchone()[0], None)
-
-        self.db.close()
-        self.db = self.workflow._open()
-        self.receive(envelope(11, "report", "ambiguous-child"))
-        self.step()
-        self.assertEqual(self.reduce_calls, [])
-        self.assertEqual(len(self.posts), 2)
-        self.assertIn("Workflow root #10, parent #10", self.posts[0][1])
-        self.assertIn("results/10/plan.md", self.posts[0][1])
-        self.db.execute("UPDATE outbox SET retry_at=0")
-        self.db.execute("UPDATE events SET retry_at=0")
-        self.db.commit()
-        self.step()
-        self.assertEqual(len(self.posts), 2)
-        self.assertEqual(self.reduce_calls, [])
-        self.receive(envelope(12, "report", "failed", "failed"))
-        self.step()
-        self.assertEqual(self.db.execute("SELECT state FROM issues WHERE number=12").fetchone()[0],
-                         "failed")
-        unverified = envelope(12, "report", "unverified")
-        unverified.pop("artifact_commit")
-        self.receive(unverified)
-        self.step()
-        self.assertEqual(self.reduce_calls, [])
-        completed = envelope(12, "report", "recovered")
-        self.receive(completed)
-        self.receive(completed)
-        self.receive(envelope(12, "report", "other-completion"))
-        self.step(2)
-        self.assertEqual(len(self.map_calls), 1)
-        self.assertEqual(len(self.reduce_calls), 1)
-        self.assertEqual(self.reduce_calls[0][:2], (10, 10))
-        self.assertEqual([artifact.issue for artifact in self.reduce_calls[0][2]], [11, 12])
-
-    def test_structured_logs_follow_fanout_and_reduce_through_recovery(self):
-        with self.assertLogs("lumiqot_workflow", "DEBUG") as captured:
-            self.exercise_restart_partial_fanout_and_lost_response()
-
-        def records(message):
-            return [record for record in captured.records if record.msg == message]
-
-        root, = records("root_accepted")
-        self.assertEqual((root.workflow_id, root.repo, root.root, root.event_id, root.artifact_type),
-                         ("workflow-test", "demo.gitea/tasks", 10, "root", "plan"))
-        planned, = records("fanout_planned")
-        self.assertEqual((planned.parent, planned.artifact_type, planned.total), (10, "report", 2))
-        self.assertTrue(any(r.outcome == "post_unconfirmed" and r.task_key == "one" and r.will_retry
-                            for r in records("fanout_issue_failed")))
-        self.assertEqual({(r.issue, r.task_key, r.outcome) for r in records("fanout_issue_confirmed")},
-                         {(11, "one", "reconciled"), (12, "two", "created")})
-        recovery, = records("workflow_recovered")
-        self.assertEqual((recovery.pending_issues, recovery.unconfirmed_issues), (2, 1))
-        progress = records("reduce_progress")
-        self.assertTrue(any(r.completed == 1 and r.failed == 1 and r.outcome == "blocked"
-                            for r in progress))
-        self.assertTrue(any(r.completed == 1 and r.rejected == 1 for r in progress))
-        self.assertEqual((progress[-1].completed, progress[-1].total, progress[-1].outcome),
-                         (2, 2, "ready"))
-        self.assertEqual([(r.hook_mode, r.outcome) for r in records("hook_finished")],
-                         [("map", "completed"), ("reduce", "completed")])
-        self.assertTrue(all(r.duration_ms >= 0 for r in records("hook_finished")))
-        self.assertEqual({r.outcome for r in records("artifact_verification")}, {"verified", "rejected"})
-        self.assertTrue(all(r.levelname == "DEBUG" for r in records("event_duplicate")))
-        self.assertTrue(records("event_duplicate"))
-
-    def test_attempt_order_survives_restart(self):
-        failed = envelope(10, "plan", "failure", "failed")
-        failed.update(turn=2, attempt=2)
-        self.receive(failed)
-        self.step()
-        self.db.close()
-        self.db = self.workflow._open()
-
-        old_completion = dict(envelope(10, "plan", "old-completion"), turn=2, attempt=1,
-                              timestamp=stamp(30))
-        old_failure = dict(envelope(10, "plan", "old-failure", "failed"), turn=1, attempt=9,
-                           timestamp=stamp(30))
-        late_start = dict(envelope(10, "plan", "late-start", "started"), turn=2, attempt=2,
-                          timestamp=stamp(30))
-        for event in (old_completion, old_failure, late_start):
-            self.receive(event)
-            self.step()
-        self.assertEqual(self.map_calls, [])
-        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "failed")
-        self.assertEqual(self.db.execute(
-            "SELECT COUNT(*) FROM events WHERE outcome='stale'").fetchone()[0], 3)
-
-        retry = dict(envelope(10, "plan", "retry", "started"), turn=3, timestamp=stamp(2))
-        self.receive(retry)
-        self.step()
-        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "started")
-        self.receive(dict(envelope(10, "plan", "success"), turn=3, timestamp=stamp(3)))
-        self.step()
-        self.assertEqual(len(self.map_calls), 1)
-        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "verified")
-
-    def test_legacy_failed_issue_keeps_attempt_order_after_upgrade(self):
-        self.db.close()
-        self.workflow.database.unlink()
-        failed = dict(envelope(10, "plan", "legacy-failure", "failed"), turn=2, attempt=3)
-        failed["recorded_at"] = utc_time(failed["timestamp"])
-        with closing(sqlite3.connect(self.workflow.database)) as legacy, legacy:
-            legacy.executescript(SCHEMA)
-            legacy.execute(
-                "INSERT INTO issues(number, root, kind, state, recorded_at) VALUES (10, 10, 'plan', 'failed', ?)",
-                (failed["recorded_at"],),
-            )
-            legacy.execute(
-                "INSERT INTO events(id, issue, payload, outcome) VALUES (?, 10, ?, 'failed')",
-                (failed["event_id"], json.dumps(failed)),
-            )
-        self.db = self.workflow._open()
-        self.receive(dict(envelope(10, "plan", "old"), turn=2, attempt=2, timestamp=stamp(30)))
-        self.step()
-        saved = self.db.execute("SELECT state, event_turn, event_attempt FROM issues").fetchone()
-        self.assertEqual(tuple(saved), ("failed", 2, 3))
-        self.assertEqual(self.map_calls, [])
-
-    def test_completion_waiting_for_verification_fences_older_attempt(self):
-        current = dict(envelope(10, "plan", "current"), attempt=2)
-        self.receive(current)
-        with patch.object(Gitea, "verify", side_effect=Retryable("temporary fetch error")):
-            self.step()
-        self.assertEqual(self.db.execute("SELECT state FROM issues").fetchone()[0], "verifying")
-        self.receive(envelope(10, "plan", "old"))
-        self.step()
-        self.assertEqual(self.map_calls, [])
-        with self.db:
-            self.db.execute("UPDATE events SET retry_at=0 WHERE id='current'")
-        self.step()
-        self.assertEqual(len(self.map_calls), 1)
-
-    def test_logs_never_include_exception_messages_payloads_or_unsafe_event_ids(self):
-        secret = "https://user:credential@example.invalid/object"
-        event = envelope(10, "plan", secret + "\nforged")
-        event["body"] = "private issue body"
-        event["artifact_commit"]["repository"] = secret
-        callback = self.workflow._maps["plan"]
-
-        def fail(ctx, artifact):
-            callback(ctx, artifact)
-            raise RuntimeError(secret)
-
-        self.workflow._maps["plan"] = fail
-        with self.assertLogs("lumiqot_workflow", "DEBUG") as captured:
-            self.receive(event)
-            self.step()
-        self.assertNotIn(secret, repr([record.__dict__ for record in captured.records]))
-        self.assertNotIn("private issue body", repr([record.__dict__ for record in captured.records]))
-        self.assertTrue(all(record.exc_info is None for record in captured.records))
-        receipt = next(record for record in captured.records if record.msg == "event_received")
-        self.assertTrue(receipt.event_id.startswith("sha256:"))
-        failure = next(record for record in captured.records if record.msg == "hook_finished")
-        self.assertEqual((failure.outcome, failure.error_type, failure.will_retry),
-                         ("retry", "RuntimeError", True))
-        self.assertFalse(any(record.msg == "fanout_planned" for record in captured.records))
-
-    def test_existing_outbox_is_recovered_without_task_key(self):
-        self.receive(envelope(10, "plan", "root"))
-        self.step(2)
-        with self.db:
-            self.db.execute("ALTER TABLE outbox DROP COLUMN task_key")
-            self.db.execute("UPDATE outbox SET retry_at=0")
-        self.db.close()
-        self.db = self.workflow._open()
-        with self.assertLogs("lumiqot_workflow", "INFO") as captured:
-            self.step()
-        confirmed = next(record for record in captured.records if record.msg == "fanout_issue_confirmed")
-        self.assertEqual((confirmed.issue, confirmed.outcome, confirmed.task_key),
-                         (11, "reconciled", None))
-        self.assertEqual(len(confirmed.task_id), 64)
-        self.assertEqual(len(self.posts), 1)
-
-    def test_idle_steps_do_not_log(self):
-        with self.assertNoLogs("lumiqot_workflow", "DEBUG"):
-            self.step(5)
-
-    def test_reject_external_old_untrusted_and_unmarked_issues(self):
-        self.issues[7] = issue(7, f"/ai artifact-type plan\n{self.workflow.root_marker}",
-                               20, stamp(-300))
-        self.issues[8] = issue(8, f"/ai artifact-type plan\n{self.workflow.root_marker}",
-                               99, stamp(1))
-        self.issues[9] = issue(9, "/ai artifact-type plan", 20, stamp(1))
-        self.receive(envelope(7, "plan", "old-issue"))
-        self.receive(envelope(8, "plan", "wrong-creator"))
-        self.receive(envelope(9, "plan", "wrong-marker"))
-        old_event = envelope(10, "plan", "old-event")
-        old_event["timestamp"] = stamp(-300)
-        self.receive(old_event)
-        foreign = envelope(10, "plan", "foreign")
-        foreign["repository"] = "another.gitea/repo"
-        self.receive(foreign)
-        self.step(5)
-        self.assertEqual(self.map_calls, [])
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM issues").fetchone()[0], 0)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM events WHERE outcome='ignored'")
-                         .fetchone()[0], 4)
-
-    def test_accept_root_created_in_initialization_second(self):
-        since = datetime.now(timezone.utc).replace(microsecond=0)
-        with self.db:
-            self.db.execute("UPDATE settings SET value=? WHERE key='since'",
-                            (str(since.timestamp() + .5),))
-        self.issues[10]["created_at"] = since.isoformat()
-        self.receive(envelope(10, "plan", "same-second", "started"))
-        self.step()
-        self.assertEqual(self.db.execute("SELECT root FROM issues WHERE number=10").fetchone()[0], 10)
-
-    def test_plan_rolled_back_with_failing_hook(self):
-        callback = self.workflow._maps["plan"]
-
-        def fail(ctx, artifact):
-            callback(ctx, artifact)
-            raise RuntimeError("hook contents must stay out of diagnostics")
-
-        self.workflow._maps["plan"] = fail
-        self.receive(envelope(10, "plan", "root"))
-        self.step()
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
-        self.assertEqual(self.db.execute("SELECT last_error FROM hooks").fetchone()[0],
-                         "hook raised an exception")
-
-    def test_post_is_never_retried_without_proof(self):
-        self.receive(envelope(10, "plan", "root"))
-        self.step(2)
-        del self.issues[11]  # Reconciliation cannot find the first POST.
-        self.db.execute("UPDATE outbox SET retry_at=0")
-        self.db.commit()
-        self.step()
-        self.assertEqual(len(self.posts), 1)
-        self.assertIn("unconfirmed", self.db.execute(
-            "SELECT last_error FROM outbox WHERE actor=30").fetchone()[0])
+    def test_malformed_jsonl_and_unsafe_paths(self):
+        for data in (b"\n", b"null\n\n", b"[", b"NaN", b"1e999", b"\xff",
+                     b'{"files":["files/../escape"]}', b'{"files":["/etc/passwd"]}',
+                     b'{"files":["files/missing"]}', b'{"files":["files\\a.png"]}',
+                     b'{"files":"files/a.png"}'):
+            with self.subTest(data=data), self.assertRaises(Rejected):
+                parse_records(data, artifact(7), {"files/a.png", "files/../escape", "/etc/passwd"})
 
 
 class GiteaTests(unittest.TestCase):
@@ -426,127 +144,57 @@ class CollectorTests(unittest.TestCase):
                  "-c", "commit.gpgsign=false", "commit", "-m", "test")
         return self.git(root, "rev-parse", "HEAD")
 
-    def test_fixed_definition_published_sha_and_collector(self):
+    def test_published_sha_jsonl_and_attachments(self):
         with tempfile.TemporaryDirectory() as tmp:
-            definitions = Path(tmp) / "task"
-            artifacts = Path(tmp) / "artifact"
-            definition = ".lumiqo/artifacts/report.yaml"
-            pinned = self.repository(definitions, {definition: DEFINITION})
-            sha = self.repository(artifacts, {"results/42/report.md": "hello"})
-            (definitions / definition).write_text(DEFINITION.replace(".md", ".other"))
-            self.commit(definitions)
-            gitea = replace(config(), definition_sha=pinned)
-            commit = {"repository": gitea.artifact_identity, "sha": sha, "branch": "main"}
-            with patch.object(Gitea, "identity", autospec=True,
-                              side_effect=lambda _, slug, _id: str(
-                                  definitions if slug == gitea.task_repo else artifacts)):
-                with self.assertRaises(Rejected):
-                    gitea.check_definition("report")
-                actual = gitea.verify(42, "report", commit, ("report.md",))
-                self.assertEqual(actual.sha, sha)
-                with self.assertRaises(Rejected):
-                    gitea.verify(42, "report", commit, ("other.md",))
-                with self.assertRaises(Rejected):
-                    gitea.verify(42, "report", {**commit, "repository": "different"}, ("report.md",))
-                (artifacts / "results/42/extra.md").write_text("exceeds max_count")
-                bad_sha = self.commit(artifacts)
-                with self.assertRaises(Rejected):
-                    gitea.verify(42, "report", {**commit, "sha": bad_sha}, ("report.md",))
-                self.git(artifacts, "branch", "other", bad_sha)
-                self.git(artifacts, "reset", "--hard", sha)
-                # The commit remains available only on the other branch.
+            definitions, artifacts = Path(tmp) / "task", Path(tmp) / "artifact"
+            definition = self.repository(definitions, {
+                ".lumiqo/artifacts/workflow-results.yaml": DEFINITION,
+            })
+            path = "results/42/results.jsonl"
+            sha = self.repository(artifacts, {
+                path: '{"name":"old","files":["files/report.md"]}\n',
+                "results/42/files/report.md": "Report",
+                "results/43/results.jsonl": "",
+                "results/44/extraresults.jsonl": "{}",
+                "results/45/results.jsonl": "not-json",
+            })
+            (artifacts / path).write_text('{"name":"new"}')
+            self.commit(artifacts)
+            gitea = replace(config(), definition_sha=definition)
+            commit = {"repository": gitea.artifact_identity, "branch": "main", "sha": sha}
+            with patch.object(Gitea, "identity", side_effect=[str(artifacts), str(definitions)] * 2
+                              + [str(artifacts)] * 3):
+                result = gitea.verify(42, commit)
+                self.assertEqual(result.artifact.sha, sha)
+                self.assertEqual(result[0]["name"], "old")
+                self.assertEqual(result[0].files, ("files/report.md",))
+                empty = gitea.verify(43, commit)
+                self.assertFalse(empty)
+                self.assertEqual(empty.artifact.issue, 43)
+                with self.assertRaisesRegex(Rejected, "missing results.jsonl"):
+                    gitea.verify(44, commit)
+                with self.assertRaisesRegex(Rejected, "line 1"):
+                    gitea.verify(45, commit)
+                (artifacts / "results/42/files/report.md").unlink()
+                (artifacts / "results/42/files/report.md").symlink_to("/etc/passwd")
+                bad = self.commit(artifacts)
+                with self.assertRaisesRegex(Rejected, "non-regular"):
+                    gitea.verify(42, {**commit, "sha": bad})
+
+    def test_rejects_wrong_repository_and_unpublished_sha(self):
+        gitea = config()
+        with self.assertRaisesRegex(Rejected, "invalid artifact commit"):
+            gitea.verify(42, {"repository": "other", "branch": "main", "sha": "b" * 40})
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "artifact"
+            base = self.repository(repo, {"README": "base"})
+            self.git(repo, "checkout", "--quiet", "-b", "draft")
+            (repo / "results.jsonl").write_text("{}")
+            sha = self.commit(repo)
+            self.assertNotEqual(sha, base)
+            with patch.object(Gitea, "identity", return_value=str(repo)):
                 with self.assertRaises((Rejected, Retryable)):
-                    gitea.verify(42, "report", {**commit, "sha": bad_sha}, ("report.md",))
-
-    def test_hook_reads_cached_bytes_and_restores_old_sha_after_restart(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            definitions = root / "task"
-            artifacts = root / "artifact"
-            pinned = self.repository(definitions, {".lumiqo/artifacts/report.yaml": DEFINITION})
-            path = "results/42/report.md"
-            sha = self.repository(artifacts, {path: "café", "results/43/report.md": "private"})
-            gitea = replace(config(), definition_sha=pinned)
-            seen = []
-
-            def new_workflow():
-                workflow = Workflow(
-                    "artifact-read", database=root / "state.db", gitea=gitea,
-                    root_types={"report"}, root_authors={20},
-                    artifact_paths={"report": ["report.md"]},
-                )
-
-                @workflow.on_artifact("report")
-                def read(ctx, artifact):
-                    for rejected in ("../43/report.md", "results/42/report.md", "./report.md",
-                                     "/report.md", "report.md\\", "other.md", "."):
-                        with self.assertRaises(ValueError):
-                            artifact.read_bytes(rejected)
-                    self.assertEqual(artifact.read_bytes("report.md"), "café".encode())
-                    self.assertEqual(artifact.read_text("report.md"), "café")
-                    self.assertEqual(artifact.read_text("report.md", "latin-1"), "cafÃ©")
-                    seen.append(artifact)
-
-                return workflow
-
-            workflow = new_workflow()
-            actual_issue = issue(42, f"/ai artifact-type report\n{workflow.root_marker}",
-                                 20, stamp(1))
-            event = envelope(42, "report", "completed")
-            event["artifact_commit"]["sha"] = sha
-            with (
-                patch.object(Gitea, "issue", return_value=actual_issue),
-                patch.object(Gitea, "identity", autospec=True,
-                             side_effect=lambda _, slug, _id: str(
-                                 definitions if slug == gitea.task_repo else artifacts)) as identity,
-                patch("lumiqot_workflow.services.fetch_commit", wraps=fetch_commit) as fetch,
-            ):
-                with closing(workflow._open()) as db:
-                    workflow._receive(db, event["type"], json.dumps(event).encode())
-                    workflow._event(db, db.execute("SELECT * FROM events").fetchone())
-                    hook = db.execute("SELECT * FROM hooks").fetchone()
-                    metadata = json.loads(db.execute("SELECT artifact FROM issues").fetchone()[0])
-                    self.assertEqual(metadata, {
-                        "issue": 42, "type": "report", "repository": gitea.artifact_identity,
-                        "branch": "main", "sha": sha, "paths": ["report.md"],
-                    })
-                    identity.reset_mock()
-                    workflow._hook(db, hook)
-                    identity.assert_not_called()
-                    fetch.assert_not_called()
-                    with self.assertRaises(RuntimeError):
-                        seen[-1].read_bytes("report.md")
-                    # Model a still-pending hook in a reopened database.
-                    with db:
-                        db.execute("UPDATE hooks SET done=0")
-
-                (artifacts / path).write_text("updated branch contents")
-                self.commit(artifacts)
-                restarted = new_workflow()
-                with closing(restarted._open()) as db:
-                    hook = db.execute("SELECT * FROM hooks").fetchone()
-                    shallow = root / "shallow"
-                    subprocess.run(
-                        ["git", "clone", "--quiet", "--depth=1", artifacts.as_uri(), str(shallow)],
-                        check=True,
-                    )
-                    with patch.object(Gitea, "identity", return_value=str(shallow)):
-                        with self.assertRaises(Retryable):
-                            restarted._hook(db, hook)
-                    self.assertEqual(db.execute("SELECT done FROM hooks").fetchone()[0], 0)
-
-                    with patch("lumiqot_workflow.services.MAX_ARTIFACT_READ_BYTES", 4):
-                        with self.assertRaisesRegex(ValueError, "read limit"):
-                            restarted._hook(db, hook)
-                    self.assertEqual(db.execute("SELECT done FROM hooks").fetchone()[0], 0)
-                    fetch.reset_mock()
-                    restarted._hook(db, hook)
-                    self.assertEqual(fetch.call_count, 1)
-                    self.assertEqual(fetch.call_args.args[2], sha)
-                    self.assertEqual(db.execute("SELECT done FROM hooks").fetchone()[0], 1)
-                    self.assertEqual(len(seen), 2)
-                    with self.assertRaises(RuntimeError):
-                        seen[-1].read_text("report.md")
+                    gitea.verify(42, {"repository": gitea.artifact_identity, "branch": "main", "sha": sha})
 
 
 @unittest.skipUnless(shutil.which("nats-server"), "requires nats-server")
@@ -594,12 +242,9 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
 
     async def check_consumer(self, tmp, url, token, js):
         await js.add_stream(name="LUMIQO_EVENTS", subjects=[PREFIX + "*"])
-        old = envelope(10, "plan", "before-consumer", "started")
+        old = envelope(10, "before-consumer", "started")
         await js.publish(old["type"], json.dumps(old).encode())
-        workflow = Workflow(
-            "integration", database=Path(tmp) / "sdk.db", gitea=config(),
-            root_types={"plan"}, root_authors={20}, artifact_paths={"plan": ["plan.md"]},
-        )
+        workflow = Runtime("integration", Path(tmp) / "sdk.db", config(), 20)
         workflow._notify_systemd = True
         notify = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
         address = str(Path(tmp) / "notify")
@@ -618,17 +263,20 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict(os.environ, {"NATS_URL": url, "NATS_TOKEN": token, "NOTIFY_SOCKET": address}),
             patch.object(Gitea, "issue", return_value=issue(
-                10, f"/ai artifact-type plan\n{workflow.root_marker}", 20, stamp(1)
+                10, f"{DIRECTIVE}\n{workflow.root_marker}", 20, stamp(1)
             )),
             patch.object(Msg, "ack_sync", check_saved_before_ack),
             self.assertLogs("lumiqot_workflow", "DEBUG") as captured,
         ):
-            running = asyncio.create_task(workflow.run(stop=stop))
+            async def callback(_root):
+                test.fail("started event must not run the workflow")
+
+            running = asyncio.create_task(workflow.run(callback, stop))
             try:
                 ready = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(notify, 128), 5)
                 self.assertEqual(ready, b"READY=1")
                 await js.consumer_info("LUMIQO_EVENTS", workflow.name)
-                event = envelope(10, "plan", "after-consumer", "started")
+                event = envelope(10, "after-consumer", "started")
                 data = json.dumps(event).encode()
                 await js.publish(event["type"], data)
                 await js.publish(event["type"], data)
@@ -665,5 +313,307 @@ class JetStreamTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(.02)
 
 
+def crash():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+class TrackerFixture:
+    """Persistent stand-in for Gitea Issues. Git reads use the production verifier."""
+
+    def __init__(self, root, mode="normal"):
+        self.root = Path(root)
+        self.mode = mode
+        self.database = self.root / "tracker.sqlite"
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS issues (
+                    number INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL,
+                    created TEXT NOT NULL
+                )
+            """)
+
+    def rows(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute("SELECT * FROM issues ORDER BY number").fetchall()
+
+    def add(self, title, body):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            return db.execute(
+                "INSERT INTO issues(title,body,created) VALUES (?,?,?)", (title, body, stamp()),
+            ).lastrowid
+
+    def issue(self, _gitea, number):
+        for n, _title, body, created in self.rows():
+            if n == number:
+                return issue(n, body, 20, created)
+        raise AssertionError(f"unknown fixture Issue #{number}")
+
+    def matching(self, _gitea, marker, actor):
+        if self.mode == "before-post":
+            crash()
+        matches = [number for number, _, body, _ in self.rows() if marker in body.splitlines()]
+        if actor != 20 or len(matches) > 1:
+            raise AssertionError("invalid reconciliation")
+        return next(iter(matches), None)
+
+    def create(self, _gitea, title, body, label):
+        if label != 7:
+            raise AssertionError("bad fixture label")
+        number = self.add(title, body)
+        if self.mode == "after-post":
+            crash()
+        return number
+
+    def identity(self, gitea, slug, repo_id):
+        if (slug, repo_id) == (gitea.task_repo, gitea.task_repo_id):
+            return str(self.root / "task")
+        if (slug, repo_id) == (gitea.artifact_repo, gitea.artifact_repo_id):
+            return str(self.root / "artifact")
+        raise AssertionError("repository identity changed")
+
+
+async def fixture_script(root):
+    targets = await agent("Enumerate products", inputs=[root])
+    findings = await parallel(agent(f"Inspect {target['name']}", inputs=[target]) for target in targets)
+    if not any(findings):
+        raise AssertionError("fixture expected a nonempty map")
+    assert await parallel([]) == []
+    followup = await parallel(agent(f"Refine {record['name']}", inputs=[record])
+                              for result in findings for record in result)
+    await agent("Write report", inputs=followup)
+
+
+def run_fixture(root, mode):
+    tracker = TrackerFixture(root, mode)
+    status = {
+        "url": "http://127.0.0.1:4567", "instance_id": "a" * 32,
+        "data_dir": root, "tea": f"{root}/tea",
+    }
+    companion = {"description": "fixture-marker"}
+    with (
+        patch("lumiqot_workflow.managed._managed_status", return_value=status),
+        patch.object(Gitea, "_repository", return_value=companion),
+        patch.object(Gitea, "identity", autospec=True, side_effect=tracker.identity),
+        patch.object(Gitea, "actor", return_value=20),
+        patch.object(Gitea, "codex_label", return_value=7),
+        patch.object(Gitea, "issue", autospec=True, side_effect=tracker.issue),
+        patch.object(Gitea, "matching_issues", autospec=True, side_effect=tracker.matching),
+        patch.object(Gitea, "create", autospec=True, side_effect=tracker.create),
+    ):
+        workflow(fixture_script)()
+
+
+@unittest.skipUnless(shutil.which("nats-server") and shutil.which("git")
+                     and shutil.which("artifact-collector"),
+                     "requires isolated NATS, Git and artifact-collector")
+class RestartTests(unittest.IsolatedAsyncioTestCase):
+    async def until(self, predicate):
+        async with asyncio.timeout(20):
+            while not (value := predicate()):
+                await asyncio.sleep(0.05)
+            return value
+
+    async def test_process_crashes_and_recovers_parallel_workflow(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        git = CollectorTests()
+        revision = git.repository(root / "task", {".lumiqo/artifacts/workflow-results.yaml": DEFINITION})
+        git.repository(root / "artifact", {"README": "fake Worker artifact companion"})
+        tracker = TrackerFixture(root)
+        gitea = config()
+        workflow_id = "wf-" + "b" * 32
+        state_dir = root / "state"
+        run = Runtime(workflow_id, state_dir / "workflow-v2.sqlite3", gitea, 20)
+        registration, worker_config = root / "registration.json", root / "worker.json"
+        worker_config.write_text("{}")
+        instance = "a" * 32
+        registration.write_text(json.dumps({
+            "version": 2, "name": "tasks", "workflow_id": workflow_id, "status": "installed",
+            "state_directory": str(state_dir), "root_author": 20,
+            "worker_path": str(root / "worker"), "worker_config": str(worker_config),
+            "repository": {
+                "slug": "workflow/tasks", "host": "http://127.0.0.1:4567", "instance_id": instance,
+                "repository_id": gitea.task_repo_id, "initial_commit": revision, "published": True,
+            },
+        }))
+        (root / "persistent-local.json").write_text(json.dumps({"repositories": {
+            f"gitea:{instance}:{gitea.task_repo_id}": {
+                "name": gitea.artifact_identity, "id": gitea.artifact_repo_id, "instance": instance,
+                "source": "workflow.gitea/tasks", "marker": "fixture-marker",
+            },
+        }}))
+        with socket.socket() as reserving:
+            reserving.bind(("127.0.0.1", 0))
+            port = reserving.getsockname()[1]
+        token = "fixture-only"
+        broker = await asyncio.create_subprocess_exec(
+            "nats-server", "-js", "-a", "127.0.0.1", "-p", str(port), "-sd", str(root / "broker"),
+            "--auth", token, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        async def stop_process(process):
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+
+        self.addAsyncCleanup(stop_process, broker)
+        url = f"nats://127.0.0.1:{port}"
+        async with asyncio.timeout(5):
+            while True:
+                try:
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                except OSError:
+                    await asyncio.sleep(0.02)
+                else:
+                    writer.close()
+                    await writer.wait_closed()
+                    break
+        nc = await nats.connect(url, token=token)
+        self.addAsyncCleanup(nc.close)
+        js = nc.jetstream()
+        await js.add_stream(name=run.stream, subjects=[PREFIX + "*"])
+
+        async def start(mode):
+            address = root / f"{mode}.sock"
+            address.unlink(missing_ok=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notice:
+                notice.bind(str(address))
+                notice.setblocking(False)
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, __file__, "--fixture", str(root), mode,
+                    env={**os.environ, "NATS_URL": url, "NATS_TOKEN": token,
+                         "NOTIFY_SOCKET": str(address), "LUMIQOT_WORKFLOW_CONFIG": str(registration),
+                         "LUMIQOT_WORKFLOW_STATE_DIR": str(state_dir)},
+                    stderr=subprocess.DEVNULL,
+                )
+                self.addAsyncCleanup(stop_process, process)
+                ready = await asyncio.wait_for(asyncio.get_running_loop().sock_recv(notice, 128), 8)
+                self.assertEqual(ready, b"READY=1")
+                return process
+
+        async def publish(number, name, state="completed", data=None, *, attempt=1):
+            event = envelope(number, name, state, attempt=attempt)
+            event["repository"] = "workflow.gitea/tasks"
+            if data is not None:
+                out = root / "artifact" / "results" / str(number)
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "results.jsonl").write_text(data)
+                if "files/report.md" in data:
+                    (out / "files").mkdir()
+                    (out / "files/report.md").write_text("Verified report")
+                event["artifact_commit"]["sha"] = git.commit(root / "artifact")
+            await js.publish(event["type"], json.dumps(event).encode())
+            return event
+
+        def one(query, *args):
+            with closing(sqlite3.connect(run.database)) as db:
+                return db.execute(query, args).fetchone()
+
+        def number(title):
+            return next((n for n, t, _, _ in tracker.rows() if t == title), None)
+
+        def outcome(name, state):
+            return one("SELECT outcome FROM events WHERE id=?", name) == (state,)
+
+        first = await start("before-post")
+        root_number = tracker.add("Root", f"{run.root_marker}\n{DIRECTIVE}")
+        await publish(root_number, "root-finished", data='{"run":"fixture"}\n')
+        self.assertEqual(await asyncio.wait_for(first.wait(), 12), -signal.SIGKILL)
+        self.assertEqual(len(tracker.rows()), 1)
+        self.assertEqual(one("SELECT COUNT(*), COUNT(actor) FROM outbox"), (1, 0))
+
+        second = await start("after-post")
+        self.assertEqual(await asyncio.wait_for(second.wait(), 12), -signal.SIGKILL)
+        enumeration = number("Enumerate products")
+        self.assertIsNotNone(enumeration)
+        self.assertEqual(one("SELECT actor, number FROM outbox"), (20, None))
+        await publish(enumeration, "enumerated", data='{"name":"first"}\n{"name":"second"}\n')
+
+        third = await start("normal")
+        map_second = await self.until(lambda: number("Inspect second"))
+        map_first = await self.until(lambda: number("Inspect first"))
+        await publish(map_second, "second-done", data='{"name":"second"}\n')
+        await self.until(lambda: outcome("second-done", "verified"))
+        await publish(map_first, "first-failed", "failed")
+        await self.until(lambda: one("SELECT state FROM runs") == ("blocked",))
+        self.assertIsNone(number("Refine second"))
+        await stop_process(third)
+        self.assertEqual(third.returncode, -signal.SIGKILL)
+
+        await publish(map_first, "first-recovered", "started", attempt=2)
+        await publish(map_first, "first-done", data='{"name":"first"}\n', attempt=2)
+        await publish(map_first, "delayed-old-failure", "failed", attempt=1)
+        fourth = await start("normal")
+        first_refinement = await self.until(lambda: number("Refine first"))
+        second_refinement = await self.until(lambda: number("Refine second"))
+        await publish(second_refinement, "refined-second", data='{"name":"second"}\n')
+        await publish(first_refinement, "refined-first", data='{"name":"first"}\n')
+        report = await self.until(lambda: number("Write report"))
+        report_body = next(body for n, _, body, _ in tracker.rows() if n == report)
+        self.assertLess(report_body.index(f"results/{first_refinement}/results.jsonl"),
+                        report_body.index(f"results/{second_refinement}/results.jsonl"))
+        self.assertIn(f"results/{enumeration}/results.jsonl",
+                      next(body for n, _, body, _ in tracker.rows() if n == map_second))
+        report_event = await publish(
+            report, "report-done", data='{"files":["files/report.md"]}\n',
+        )
+        await self.until(lambda: one("SELECT state FROM runs") == ("done",))
+        self.assertTrue(outcome("delayed-old-failure", "ignored"))
+        self.assertEqual(len(tracker.rows()), 7)
+        encoded, = one("SELECT result FROM issues WHERE number=?", report)
+        result = result_from_json(encoded)
+        self.assertEqual(result.artifact.sha, report_event["artifact_commit"]["sha"])
+        self.assertEqual(result[0].files, ("files/report.md",))
+        fourth.terminate()
+        self.assertEqual(await asyncio.wait_for(fourth.wait(), 8), 0)
+        final_process = await start("normal")
+        final_process.terminate()
+        self.assertEqual(await asyncio.wait_for(final_process.wait(), 8), 0)
+        self.assertEqual(len(tracker.rows()), 7)
+
+
+class ReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replay_checks_batch_shape_before_dispatch(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("replay-test", root / "db", config(), 20)
+        self.addCleanup(runtime.database.unlink, missing_ok=True)
+        with closing(runtime._open()) as db:
+            first = _Run(runtime, db, 1)
+            markers = first.plan([agent("same"), agent("same")], mode="parallel")
+            self.assertNotEqual(*markers)
+            self.assertEqual(first.plan([], mode="parallel"), [])
+        with closing(runtime._open()) as db:
+            replay = _Run(runtime, db, 1)
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                replay.plan([agent("same")], mode="parallel")
+            self.assertEqual(replay.plan([agent("same"), agent("same")], mode="parallel"), markers)
+            with self.assertRaisesRegex(RuntimeError, "before reaching all saved calls"):
+                replay.finish()
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2)
+
+    async def test_unconfirmed_request_is_never_reposted(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("replay-test", root / "db", config(), 20)
+        with closing(runtime._open()) as db:
+            _Run(runtime, db, 1).plan([agent("one")], mode="agent")
+            row = db.execute("SELECT * FROM outbox").fetchone()
+            with (
+                patch.object(Gitea, "actor", return_value=20),
+                patch.object(Gitea, "matching_issues", return_value=None),
+                patch.object(Gitea, "codex_label", return_value=7),
+                patch.object(Gitea, "check_definition"),
+                patch.object(Gitea, "create", side_effect=Retryable("lost response")) as create,
+            ):
+                with self.assertRaisesRegex(Retryable, "lost response"):
+                    await runtime._dispatch(db, row)
+                saved = db.execute("SELECT * FROM outbox").fetchone()
+                self.assertEqual(saved["actor"], 20)
+                with self.assertRaisesRegex(Retryable, "awaiting reconciliation"):
+                    await runtime._dispatch(db, saved)
+                create.assert_called_once()
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 4 and sys.argv[1] == "--fixture":
+        run_fixture(*sys.argv[2:])
+    else:
+        unittest.main()

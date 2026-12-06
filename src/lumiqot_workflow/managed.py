@@ -1,14 +1,19 @@
 """Read the configuration supplied by a Lumiqot Workflow installation."""
 
+import asyncio
+import functools
 import json
+import logging
 import os
 import re
+import signal
 from pathlib import Path
 
-from .model import SHA, SLUG, Retryable
+from ._logging import error_type
+from .model import SHA, SLUG, Rejected, Retryable
 from .services import Gitea, command
 from .transport import nats_settings
-from .workflow import Workflow
+from .workflow import Runtime
 
 
 def _unique_mapping(pairs):
@@ -93,21 +98,18 @@ def _persistent_local(registry, instance, task_id, task_identity):
     return slug, entry
 
 
-def script_workflow() -> Workflow:
-    """Build the event-driven workflow configured by the stdin installer."""
+def _installed_runtime() -> Runtime:
     config_file = _absolute_path(os.environ.get("LUMIQOT_WORKFLOW_CONFIG"), "LUMIQOT_WORKFLOW_CONFIG")
     state_dir = _absolute_path(os.environ.get("LUMIQOT_WORKFLOW_STATE_DIR"), "LUMIQOT_WORKFLOW_STATE_DIR")
     config = _record(config_file, "Workflow registration")
     name, task = config.get("workflow_id"), config.get("repository")
-    if (type(config.get("version")) is not int or config["version"] != 1
+    if (type(config.get("version")) is not int or config["version"] != 2
             or config.get("status") not in ("installing", "installed")
             or not _matches(re.compile(r"wf-[a-f0-9]{32}"), name)
             or state_dir != _absolute_path(config.get("state_directory"), "registration state_directory")
             or not isinstance(task, dict) or task.get("published") is not True
             or task.get("slug") != f"workflow/{config.get('name')}"
-            or not isinstance(config.get("root_types"), list)
-            or not isinstance(config.get("root_authors"), list)
-            or not isinstance(config.get("artifacts"), dict)):
+            or not _repository_id(config.get("root_author"))):
         raise ValueError("invalid Workflow registration")
     worker = _absolute_path(config.get("worker_path"), "Workflow Worker executable")
     worker_config = _absolute_path(config.get("worker_config"), "Worker config")
@@ -137,15 +139,51 @@ def script_workflow() -> Workflow:
     gitea = Gitea(host=host, login=f"lumiqo-worker-{instance[:12]}", tea=str(tea),
                   task_repo=slug, task_repo_id=task_id, artifact_repo=artifact_slug,
                   artifact_repo_id=entry["id"], artifact_identity=entry["name"], definition_sha=sha)
-    workflow = Workflow(name, database=state_dir / "workflow.sqlite3", gitea=gitea,
-                        root_types=config["root_types"], root_authors=config["root_authors"],
-                        artifact_paths=config["artifacts"])
+    workflow = Runtime(name, state_dir / "workflow-v2.sqlite3", gitea, config["root_author"])
     workflow._notify_systemd = True
     try:
         gitea.identity(slug, task_id)
+        if gitea.actor() != config["root_author"]:
+            raise ValueError("managed Gitea account differs from the registered root author")
         companion = gitea._repository(artifact_slug, entry["id"])
     except Retryable:
         raise ValueError("cannot verify managed Gitea repository IDs using the Worker tea login") from None
     if companion.get("description") != entry["marker"]:
         raise ValueError("Gitea companion does not match the Persistent Local marker")
+    try:
+        gitea.check_definition()
+    except (Retryable, Rejected):
+        raise ValueError("cannot verify pinned workflow artifact definition") from None
     return workflow
+
+
+def workflow(callback):
+    """Turn an async workflow function into the installed service entry point."""
+    if not asyncio.iscoroutinefunction(callback):
+        raise TypeError("@workflow requires an async function")
+
+    @functools.wraps(callback)
+    def launch():
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s "
+            "root=%(root)s issue=%(issue)s dispatch=%(task_id)s error=%(error_type)s",
+            defaults={"root": "-", "issue": "-", "task_id": "-", "error_type": "-"},
+        ))
+        logging.basicConfig(level=logging.INFO, handlers=[handler])
+
+        async def serve():
+            stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, stop.set)
+            runtime = await asyncio.to_thread(_installed_runtime)
+            await runtime.run(callback, stop)
+
+        try:
+            asyncio.run(serve())
+        except Exception as exc:
+            logging.getLogger(__name__).error("workflow startup or service failed (%s)", error_type(exc))
+            raise SystemExit(1) from None
+
+    return launch

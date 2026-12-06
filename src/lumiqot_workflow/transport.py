@@ -48,15 +48,6 @@ async def bind(workflow, db, js):
     return await js.pull_subscribe_bind(stream=workflow.stream, consumer=workflow.name)
 
 
-async def _work(workflow, db):
-    job = asyncio.create_task(asyncio.to_thread(workflow._step, db))
-    try:
-        await asyncio.shield(job)
-    except asyncio.CancelledError:
-        await job
-        raise
-
-
 def nats_settings():
     url, token = os.environ.get("NATS_URL"), os.environ.get("NATS_TOKEN")
     error = "set NATS_URL without credentials and provide NATS_TOKEN"
@@ -73,7 +64,6 @@ def nats_settings():
     return url, token
 
 
-
 def notify_systemd_ready():
     address = os.environ.get("NOTIFY_SOCKET")
     if not address:
@@ -83,7 +73,8 @@ def notify_systemd_ready():
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
         notifier.sendto(b"READY=1", address)
 
-async def serve(workflow, db, stop):
+
+async def serve(workflow, db, stop, ready):
     url, token = nats_settings()
     fields = workflow._log_fields(stream=workflow.stream)
     start = time.monotonic()
@@ -101,8 +92,8 @@ async def serve(workflow, db, stop):
         if workflow._notify_systemd:
             notify_systemd_ready()
         LOG.info("jetstream_consumer_ready", extra={**fields, "duration_ms": elapsed_ms(start)})
-        while stop is None or not stop.is_set():
-            await _work(workflow, db)
+        ready.set()
+        while not stop.is_set():
             delivery_fields = fields
             operation = "fetch"
             try:

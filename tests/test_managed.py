@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from lumiqot_workflow import script_workflow
+from lumiqot_workflow.managed import _installed_runtime
 
 
 class ScriptWorkflowTest(unittest.TestCase):
@@ -31,10 +31,10 @@ class ScriptWorkflowTest(unittest.TestCase):
             "published": True,
         }
         self.installation = {
-            "version": 1, "name": "w7-review", "workflow_id": self.workflow_id, "status": "installing",
+            "version": 2, "name": "w7-review", "workflow_id": self.workflow_id, "status": "installing",
             "state_directory": str(self.state), "repository": self.task,
             "worker_path": str(self.worker), "worker_config": str(self.worker_config),
-            "root_types": ["plan"], "root_authors": [9], "artifacts": {"plan": ["plan.md"]},
+            "root_author": 9,
         }
         self.status = {
             "phase": "ready", "url": self.host, "instance_id": self.instance,
@@ -61,6 +61,7 @@ class ScriptWorkflowTest(unittest.TestCase):
         }, clear=True))
         self.worker_config.write_text('{"state_dir": "/example/worker"}')
         self.commands = []
+        self.enterContext(patch("lumiqot_workflow.services.Gitea.check_definition"))
         self.enterContext(patch("lumiqot_workflow.services.subprocess.run", self.run_command))
 
     def run_command(self, argv, **kwargs):
@@ -68,6 +69,8 @@ class ScriptWorkflowTest(unittest.TestCase):
         if argv == [str(self.worker), "-config", str(self.worker_config),
                     "-mode", "gitea-status"]:
             payload = self.status
+        elif argv[-1] == f"{self.host}/api/v1/user":
+            payload = {"id": 9}
         else:
             self.assertEqual(argv[:4], [
                 str(self.tea), "api", "--login", f"lumiqo-worker-{self.instance[:12]}",
@@ -81,7 +84,7 @@ class ScriptWorkflowTest(unittest.TestCase):
     def build(self, **kwargs):
         self.registry_path.write_text(json.dumps({"repositories": self.entries}))
         self.installation_path.write_text(json.dumps({**self.installation, **kwargs}))
-        return script_workflow()
+        return _installed_runtime()
 
     def test_resolves_and_reuses_installation_identity(self):
         first, second = self.build(), self.build()
@@ -93,11 +96,11 @@ class ScriptWorkflowTest(unittest.TestCase):
         self.assertEqual(first.name, second.name)
         self.assertEqual(first.name, self.workflow_id)
         self.assertEqual(first.database, second.database)
-        self.assertEqual(first.database, self.state / "workflow.sqlite3")
+        self.assertEqual(first.database, self.state / "workflow-v2.sqlite3")
         self.assertEqual(first.root_marker, f"<!-- lumiqot-workflow-root:{self.workflow_id} -->")
-        self.assertEqual(first.root_authors, {9})
+        self.assertEqual(first.root_author, 9)
         self.assertEqual(first.stream, "LUMIQO_EVENTS")
-        self.assertEqual(len(self.commands), 6)
+        self.assertEqual(len(self.commands), 8)
         self.assertFalse(self.state.exists())
 
     def test_requires_published_task_and_pin(self):
@@ -125,7 +128,7 @@ class ScriptWorkflowTest(unittest.TestCase):
     def test_rejects_duplicate_json_keys(self):
         self.installation_path.write_text('{"version": 1, "version": 2}')
         with self.assertRaisesRegex(ValueError, "cannot read Workflow registration"):
-            script_workflow()
+            _installed_runtime()
 
     def test_rejects_wrong_instance_and_disabled_persistent_local(self):
         with patch.dict(self.status, {"instance_id": "12" * 16}):
@@ -155,9 +158,11 @@ class ScriptWorkflowTest(unittest.TestCase):
                 self.build()
 
     def test_validates_root_allowlist_before_repository_calls(self):
-        with self.assertRaisesRegex(ValueError, "allowed Gitea author IDs"):
-            self.build(root_authors=[])
-        self.assertEqual(len(self.commands), 1)
+        with self.assertRaisesRegex(ValueError, "invalid Workflow registration"):
+            self.build(root_author=[])
+        self.assertEqual(self.commands, [])
+        with self.assertRaisesRegex(ValueError, "differs from the registered root author"):
+            self.build(root_author=8)
 
 
 if __name__ == "__main__":

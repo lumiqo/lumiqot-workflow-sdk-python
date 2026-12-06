@@ -1,13 +1,22 @@
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 from pathlib import PurePosixPath
-from typing import Callable, ClassVar
 
 PREFIX = "lumiqo.events.issue."
 FILTER = PREFIX + "*"
 MAX_ARTIFACT_READ_BYTES = 8 * 1024 * 1024
+ARTIFACT_KIND = "workflow-results"
+RESULTS_PATH = "results.jsonl"
+OUTPUT_INSTRUCTIONS = (
+    "Write `$LUMIQO_ARTIFACT_DIR/results.jsonl` as UTF-8 with one JSON value per line. "
+    "Create a zero-byte file for zero results. Do not include blank lines. "
+    "Put attachments under `$LUMIQO_ARTIFACT_DIR/files/` and list their relative paths "
+    "in the relevant JSON object's `files` array (for example, `files/report.md`)."
+)
 SHA = re.compile(r"[0-9a-f]{40}")
 ARTIFACT_TYPE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -41,40 +50,80 @@ def relative_path(value):
 
 
 @dataclass(frozen=True)
-class Task:
-    key: str
-    title: str
-    body: str
-
-
-@dataclass(frozen=True)
 class Artifact:
-    """Verified artifact metadata with content access during a synchronous hook."""
+    """Publication identity of a verified results.jsonl file."""
 
     issue: int
-    type: str
+    issue_repository: str
     repository: str
     branch: str
     sha: str
-    paths: tuple[str, ...]
 
-    # Runtime state is excluded from the dataclass metadata and SQLite snapshots.
-    _verified_files: ClassVar[dict[str, bytes] | None] = None
-    _reader: ClassVar[Callable[[str], bytes] | None] = None
+    @property
+    def path(self):
+        return f"results/{self.issue}/{RESULTS_PATH}"
 
-    def read_bytes(self, path: str) -> bytes:
-        """Read an allowlisted relative path during the hook, up to 8 MiB."""
-        relative_path(path)
-        if path not in self.paths:
-            raise ValueError("path is not a verified artifact file")
-        reader = self._reader
-        if reader is None:
-            raise RuntimeError("artifact content is only available during its hook")
-        return reader(path)
 
-    def read_text(self, path: str, encoding: str = "utf-8") -> str:
-        """Read and strictly decode an allowlisted file during the hook."""
-        return self.read_bytes(path).decode(encoding)
+@dataclass(frozen=True)
+class Record:
+    """One JSON value with its original artifact, line number and file references."""
+
+    value: object
+    artifact: Artifact
+    line: int
+    files: tuple[str, ...] = ()
+
+    def __getitem__(self, key):
+        return self.value[key]
+
+
+@dataclass(frozen=True)
+class Results(Sequence[Record]):
+    """Records for one Issue, including provenance for an empty result."""
+
+    artifact: Artifact
+    records: tuple[Record, ...]
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, index):
+        return self.records[index]
+
+
+def _invalid_constant(_value):
+    raise ValueError("non-JSON constant")
+
+
+def _finite_float(value):
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("number outside supported floating point range")
+    return number
+
+
+def parse_records(content, artifact, available_files):
+    try:
+        lines = content.decode("utf-8").split("\n")
+    except UnicodeError:
+        raise Rejected("results.jsonl is not UTF-8") from None
+    if lines[-1] == "":
+        lines.pop()
+    records = []
+    for line, text in enumerate(lines, 1):
+        try:
+            value = json.loads(text, parse_constant=_invalid_constant, parse_float=_finite_float)
+            files = value.get("files", []) if isinstance(value, dict) else []
+            if not isinstance(files, list):
+                raise ValueError("files must be an array")
+            for name in files:
+                path = relative_path(name)
+                if len(path.parts) < 2 or path.parts[0] != "files" or name not in available_files:
+                    raise ValueError("missing attachment or unsafe attachment path")
+        except (ValueError, RecursionError):
+            raise Rejected(f"invalid JSON record or attachment at results.jsonl line {line}") from None
+        records.append(Record(value, artifact, line, tuple(files)))
+    return Results(artifact, tuple(records))
 
 
 def decode_event(subject, payload, provider, repository):
