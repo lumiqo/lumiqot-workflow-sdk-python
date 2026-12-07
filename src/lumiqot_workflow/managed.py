@@ -131,14 +131,28 @@ def _installed_runtime() -> Runtime:
     if task.get("host") != host or task.get("instance_id") != instance:
         raise ValueError("installed task repository differs from the managed Gitea instance")
     data_dir = _absolute_path(status.get("data_dir"), "Worker status data_dir")
-    tea = _absolute_path(status.get("tea"), "Worker status tea")
+    if "gt" in status:
+        helper = status.get("git_credential_helper")
+        if not isinstance(helper, str) or not helper.startswith("!") or "\n" in helper or "\r" in helper:
+            raise ValueError("invalid Worker status Git credential helper")
+        cli = {
+            "gt": str(_absolute_path(status["gt"], "Worker status gt")),
+            "gt_config_dir": str(_absolute_path(status.get("gt_config_dir"), "Worker status gt_config_dir")),
+            "git_credential_helper": helper,
+            "login": "lumiqo",
+        }
+    else:  # Worker releases before gt.
+        cli = {
+            "tea": str(_absolute_path(status.get("tea"), "Worker status tea")),
+            "login": f"lumiqo-worker-{instance[:12]}",
+        }
     registry = _record(data_dir / "persistent-local.json", "Persistent Local registry")
     owner, repo = slug.split("/")
     artifact_slug, entry = _persistent_local(registry, instance, task_id, f"{owner}.gitea/{repo}")
 
-    gitea = Gitea(host=host, login=f"lumiqo-worker-{instance[:12]}", tea=str(tea),
+    gitea = Gitea(host=host,
                   task_repo=slug, task_repo_id=task_id, artifact_repo=artifact_slug,
-                  artifact_repo_id=entry["id"], artifact_identity=entry["name"], definition_sha=sha)
+                  artifact_repo_id=entry["id"], artifact_identity=entry["name"], definition_sha=sha, **cli)
     workflow = Runtime(name, state_dir / "workflow-v2.sqlite3", gitea, config["root_author"])
     workflow._notify_systemd = True
     try:
@@ -147,7 +161,7 @@ def _installed_runtime() -> Runtime:
             raise ValueError("managed Gitea account differs from the registered root author")
         companion = gitea._repository(artifact_slug, entry["id"])
     except Retryable:
-        raise ValueError("cannot verify managed Gitea repository IDs using the Worker tea login") from None
+        raise ValueError("cannot verify managed Gitea repository IDs using Managed Gitea authentication") from None
     if companion.get("description") != entry["marker"]:
         raise ValueError("Gitea companion does not match the Persistent Local marker")
     try:

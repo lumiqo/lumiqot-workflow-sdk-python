@@ -107,8 +107,8 @@ class GiteaTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 0, b'{"number":42}', b"")
             self.assertEqual(gitea.create("Example", "Task body", 7), 42)
             self.assertEqual(run.call_args.args[0], [
-                "tea", "api", "--login", "test", "--method", "POST", "--data", "@-",
-                "https://example.invalid/api/v1/repos/demo/tasks/issues",
+                "gt", "api", "--host", "https://example.invalid", "--user", "test", "--no-input",
+                "repos/demo/tasks/issues", "--method", "POST", "--input", "-",
             ])
             self.assertEqual(json.loads(run.call_args.kwargs["input"]), {
                 "title": "Example", "body": "Task body", "labels": [7],

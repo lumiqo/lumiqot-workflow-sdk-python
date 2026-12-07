@@ -238,8 +238,8 @@ class Runtime:
         try:
             db.executescript(SCHEMA)
             config = asdict(self.gitea)
-            config.pop("login")
-            config.pop("tea")
+            for field in ("login", "tea", "gt", "gt_config_dir", "git_credential_helper"):
+                config.pop(field)
             identity = snapshot([2, self.name, self.stream, self.root_author, config])
             with db:
                 db.execute("INSERT OR IGNORE INTO settings VALUES ('identity', ?)", (identity,))

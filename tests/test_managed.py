@@ -69,6 +69,13 @@ class ScriptWorkflowTest(unittest.TestCase):
         if argv == [str(self.worker), "-config", str(self.worker_config),
                     "-mode", "gitea-status"]:
             payload = self.status
+        elif argv[0] == self.status.get("gt"):
+            self.assertEqual(argv[1:-1], ["api", "--host", self.host, "--user", "lumiqo", "--no-input"])
+            env = kwargs["env"]
+            self.assertEqual(env["GITEA_CLI_CONFIG_DIR"], self.status["gt_config_dir"])
+            self.assertNotIn("GITEA_TOKEN", env)
+            endpoint = argv[-1]
+            payload = {"id": 9} if endpoint == "user" else self.metadata[endpoint.removeprefix("repos/")]
         elif argv[-1] == f"{self.host}/api/v1/user":
             payload = {"id": 9}
         else:
@@ -85,6 +92,21 @@ class ScriptWorkflowTest(unittest.TestCase):
         self.registry_path.write_text(json.dumps({"repositories": self.entries}))
         self.installation_path.write_text(json.dumps({**self.installation, **kwargs}))
         return _installed_runtime()
+
+    def test_gt_is_preferred_and_preserves_the_existing_database_identity(self):
+        legacy = self.build()
+        self.state.mkdir(exist_ok=True)
+        legacy._open().close()
+        self.status.update(
+            gt=str(self.data / "bin/gt"),
+            gt_config_dir=str(self.data / "gt-config"),
+            git_credential_helper="!fixture-gt auth git-credential",
+        )
+        self.env["GITEA_TOKEN"] = "unrelated-fixture-token"
+        current = self.build()
+        self.assertIsNone(current.gitea.tea)
+        self.assertEqual(current.gitea._git_helper(), self.status["git_credential_helper"])
+        current._open().close()
 
     def test_resolves_and_reuses_installation_identity(self):
         first, second = self.build(), self.build()

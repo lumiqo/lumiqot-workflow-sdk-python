@@ -37,7 +37,9 @@ jq --arg title 'Competitive research brief' \
 
 Use an authenticated client for the managed Gitea account identified in
 `root_issue.author_ids` to POST that payload to `root_issue.url`. This is the
-account associated with the Worker's managed tea login. Install itself
+account associated with Worker's managed `gt` login. This SDK also supports
+older Workers exposing a tea login. Fresh gt-based environments require this
+SDK or a later revision. Install itself
 leaves root Issue creation to the caller. The root Issue's Worker task
 produces the research brief passed as `root`.
 

@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,11 +18,11 @@ from .model import (
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1\n"
 
 
-def command(args, *, payload=None, timeout=30, accept=(0,)):
+def command(args, *, payload=None, timeout=30, accept=(0,), env=None):
     try:
         result = subprocess.run(
             args, input=payload, capture_output=True, timeout=timeout,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env={**(os.environ if env is None else env), "GIT_TERMINAL_PROMPT": "0"},
         )
     except (OSError, subprocess.SubprocessError):
         raise Retryable("external command unavailable") from None
@@ -51,7 +52,10 @@ class Gitea:
     definition_sha: str
     task_branch: str = "main"
     artifact_branch: str = "main"
-    tea: str = field(default="tea", kw_only=True, repr=False)
+    gt: str = field(default="gt", kw_only=True, repr=False)
+    gt_config_dir: str | None = field(default=None, kw_only=True, repr=False)
+    git_credential_helper: str | None = field(default=None, kw_only=True, repr=False)
+    tea: str | None = field(default=None, kw_only=True, repr=False)
 
     def __post_init__(self):
         host = urlsplit(self.host)
@@ -78,11 +82,28 @@ class Gitea:
         return f"repos/{self.task_repo}"
 
     def api(self, endpoint, payload=None):
-        args = [self.tea, "api", "--login", self.login]
-        if payload is not None:
-            args.extend(["--method", "POST", "--data", "@-"])
         data = None if payload is None else json.dumps(payload).encode()
-        return json_output(command([*args, f"{self.host}/api/v1/{endpoint}"], payload=data))
+        if self.tea is not None:
+            args = [self.tea, "api", "--login", self.login]
+            if payload is not None:
+                args.extend(["--method", "POST", "--data", "@-"])
+            return json_output(command([*args, f"{self.host}/api/v1/{endpoint}"], payload=data))
+
+        args = [self.gt, "api", "--host", self.host, "--user", self.login, "--no-input", endpoint]
+        if payload is not None:
+            args.extend(["--method", "POST", "--input", "-"])
+        if self.gt_config_dir is None:
+            return json_output(command(args, payload=data))
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GITEA_")}
+        env.update(GITEA_CLI_CONFIG_DIR=self.gt_config_dir, GITEA_CLI_NO_UPDATE_NOTIFIER="1")
+        return json_output(command(args, payload=data, env=env))
+
+    def _git_helper(self):
+        if self.git_credential_helper is not None:
+            return self.git_credential_helper
+        if self.tea is not None:
+            return "!" + shlex.join([self.tea, "login", "helper"])
+        return "!" + shlex.join([self.gt, "auth", "git-credential", "--host", self.host, "--user", self.login])
 
     def pages(self, endpoint, query=""):
         for page in range(1, 10001):
@@ -154,7 +175,7 @@ class Gitea:
 
     def _check_definition(self, root, *, check_head=False):
         url = self.identity(self.task_repo, self.task_repo_id)
-        git = fetch_git(root / "definition.git", url, self.task_branch, self.definition_sha, self.tea)
+        git = fetch_git(root / "definition.git", url, self.task_branch, self.definition_sha, self._git_helper())
         path = f".lumiqo/artifacts/{ARTIFACT_KIND}.yaml"
         data = regular_blob(git, self.definition_sha, path)
         if check_head and regular_blob(git, "FETCH_HEAD", path) != data:
@@ -171,7 +192,7 @@ class Gitea:
                             self.artifact_branch, sha)
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            git = fetch_git(root / "artifact.git", url, self.artifact_branch, sha, self.tea)
+            git = fetch_git(root / "artifact.git", url, self.artifact_branch, sha, self._git_helper())
             prefix = f"results/{number}/"
             entries = {}
             for mode, object_id, name in tree_entries(git, sha, prefix):
@@ -254,9 +275,8 @@ def has_label(issue, name):
     )
 
 
-def init_git(directory, tea):
+def init_git(directory, helper):
     directory.mkdir()
-    helper = "!" + "'" + tea.replace("'", "'\\''") + "' login helper"
     git = ["git", "-C", str(directory), "-c", "credential.helper=",
            "-c", "credential.helper=" + helper]
     command([*git, "init", "--bare", "--quiet"])
@@ -269,8 +289,8 @@ def fetch_ref(git, url, ref):
              url, ref], timeout=60)
 
 
-def fetch_git(directory, url, branch, sha, tea):
-    git = init_git(directory, tea)
+def fetch_git(directory, url, branch, sha, helper):
+    git = init_git(directory, helper)
     ref = f"refs/heads/{branch}"
     command([*git, "check-ref-format", ref])
     fetch_ref(git, url, ref)
