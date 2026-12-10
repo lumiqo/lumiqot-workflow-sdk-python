@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections.abc import Iterable
@@ -22,6 +23,8 @@ from .services import has_label, issue_author, issue_lines
 LOG = logging.getLogger(__name__)
 POLL_INTERVAL = 0.25
 MAX_PENDING_POSTS = 8
+DEFAULT_PROFILE = "codex"
+PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 DIRECTIVE = f"/ai artifact-type {ARTIFACT_KIND}"
 EVENT_RANK = {"started": 0, "failed": 1, "completed": 2}
 SCHEMA = """
@@ -49,7 +52,8 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 CREATE TABLE IF NOT EXISTS outbox (
     marker TEXT PRIMARY KEY, root INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
-    actor INTEGER, number INTEGER UNIQUE, retry_at REAL NOT NULL DEFAULT 0, last_error TEXT
+    actor INTEGER, number INTEGER UNIQUE, retry_at REAL NOT NULL DEFAULT 0, last_error TEXT,
+    profile TEXT NOT NULL DEFAULT 'codex'
 );
 CREATE INDEX IF NOT EXISTS outbox_work ON outbox(number, retry_at);
 """
@@ -96,18 +100,31 @@ def input_reference(value):
 class _AgentCall:
     title: str
     inputs: str
+    profile: str = DEFAULT_PROFILE
+
+    def plan_entry(self):
+        # The default profile is omitted so plans saved before profiles existed still match.
+        entry = {"title": self.title, "inputs": self.inputs}
+        if self.profile != DEFAULT_PROFILE:
+            entry["profile"] = self.profile
+        return entry
 
     def __await__(self):
         return _single(self).__await__()
 
 
-def agent(task: str, *, inputs: Iterable = ()) -> _AgentCall:
-    """Prepare an Issue request. Await it directly or pass it to parallel()."""
+def agent(task: str, *, inputs: Iterable = (), profile: str = DEFAULT_PROFILE) -> _AgentCall:
+    """Prepare an Issue request. Await it directly or pass it to parallel().
+
+    profile names the Worker profile label (for example "codex" or "claude") of the child Issue.
+    """
+    if not isinstance(profile, str) or not PROFILE_PATTERN.fullmatch(profile):
+        raise ValueError("agent expects a Worker profile label name")
     if (not isinstance(task, str) or not task.strip() or "\x00" in task
             or any(line.lstrip().startswith(("/ai", "<!-- lumiqot-workflow"))
                    for line in task.splitlines())):
         raise ValueError("agent expects plain task instructions")
-    return _AgentCall(task, snapshot([input_reference(value) for value in inputs]))
+    return _AgentCall(task, snapshot([input_reference(value) for value in inputs]), profile)
 
 
 def _current_run():
@@ -149,7 +166,7 @@ class _Run:
 
     def plan(self, group, *, mode):
         position = self.position
-        encoded = snapshot([mode, [asdict(call) for call in group]])
+        encoded = snapshot([mode, [call.plan_entry() for call in group]])
         markers = []
         with self.db:
             existing = self.db.execute(
@@ -175,8 +192,8 @@ class _Run:
                     f"{call.inputs}\n\n{OUTPUT_INSTRUCTIONS}\n\n{marker}\n"
                 )
                 self.db.execute(
-                    "INSERT INTO outbox(marker, root, title, body) VALUES (?, ?, ?, ?)",
-                    (marker, self.root, title, body),
+                    "INSERT INTO outbox(marker, root, title, body, profile) VALUES (?, ?, ?, ?, ?)",
+                    (marker, self.root, title, body, call.profile),
                 )
         self.position += 1
         return markers
@@ -237,6 +254,9 @@ class Runtime:
         db.row_factory = sqlite3.Row
         try:
             db.executescript(SCHEMA)
+            if "profile" not in {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}:
+                # Databases created before profiles only dispatched codex Issues.
+                db.execute("ALTER TABLE outbox ADD COLUMN profile TEXT NOT NULL DEFAULT 'codex'")
             config = asdict(self.gitea)
             for field in ("login", "tea", "gt", "gt_config_dir", "git_credential_helper"):
                 config.pop(field)
@@ -356,14 +376,18 @@ class Runtime:
             if row["actor"] is not None:
                 raise Retryable("Issue POST unconfirmed; awaiting reconciliation")
             await external(self.gitea.check_definition)
-            label = await external(self.gitea.codex_label)
+            profile = row["profile"]
+            if profile == DEFAULT_PROFILE:
+                label = await external(self.gitea.codex_label)
+            else:
+                label = await external(self.gitea.profile_label, profile)
             with db:
                 db.execute("UPDATE outbox SET actor=? WHERE marker=?", (actor, marker))
             number = await external(self.gitea.create, row["title"], row["body"], label)
         actual = await external(self.gitea.issue, number)
         if (actual.get("pull_request") is not None or issue_author(actual) != actor
                 or marker not in issue_lines(actual) or DIRECTIVE not in issue_lines(actual)
-                or not has_label(actual, "codex")):
+                or not has_label(actual, row["profile"])):
             raise Retryable("cannot confirm child Issue identity and labels")
         with db:
             db.execute("UPDATE outbox SET number=?, actor=?, last_error=NULL WHERE marker=?",

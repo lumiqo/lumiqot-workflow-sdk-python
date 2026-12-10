@@ -26,6 +26,7 @@ async def main(root):
         "Compare the products using the findings. If there are no findings, report that. "
         "Save files/report.md and write one record with a summary and a files array naming the report.",
         inputs=[root, *findings],
+        profile="claude",  # optional: choose the Worker profile per call (default "codex")
     )
 
 
