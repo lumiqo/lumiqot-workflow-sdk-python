@@ -1,15 +1,16 @@
 # Lumiqot Workflow SDK v2
 
 Write one Python script with PEP 723 metadata. The CLI installs the script as
-a service and returns the information the caller needs to submit a root Issue.
-The SDK runs the async function once the root Issue has a verified result.
+a service. `lumiqot workflow run NAME < input.json` starts a run with a JSON
+value, which the SDK passes directly to the async function. No root Issue is
+involved.
 
 ```python
 from lumiqot_workflow import agent, parallel, workflow
 
 @workflow
-async def main(root):
-    targets = await agent("List competing products, one object with a name per line", inputs=[root])
+async def main(brief):  # the JSON value given to `workflow run`
+    targets = await agent("List competing products, one object with a name per line", inputs=[brief])
     findings = await parallel(
         agent(f"Research features of {target['name']}", inputs=[target])
         for target in targets
@@ -29,19 +30,24 @@ dependencies during installation. The CLI and SDK must both support v2.
 
 ```sh
 lumiqot workflow install < examples/workflow.py > installed.json
-jq --arg title 'Competitive research brief' \
-   --arg task 'Write one record with the product category and comparison criteria for project management tools.' \
-   '{title: $title, body: (.root_issue.body + "\n" + $task), labels: [.root_issue.label_id]}' \
-   installed.json
+echo '{"category": "project management tools"}' | lumiqot workflow run competitive-research
+# {"run_id":"run-1","state":"submitted","workflow":"competitive-research"}
+lumiqot workflow list --json
+lumiqot workflow status competitive-research --run run-1 --json
+lumiqot workflow logs competitive-research --run run-1
 ```
 
-Use an authenticated client for the managed Gitea account identified in
-`root_issue.author_ids` to POST that payload to `root_issue.url`. This is the
-account associated with Worker's managed `gt` login. This SDK also supports
-older Workers exposing a tea login. Fresh gt-based environments require this
-SDK or a later revision. Install itself
-leaves root Issue creation to the caller. The root Issue's Worker task
-produces the research brief passed as `root`.
+`run` records the run durably and returns its ID without waiting. A run
+needs no `agent()` call: the function may process the input in plain Python
+and return a JSON-serializable value, which `status` reports as the result.
+For AI preprocessing, call `agent()` explicitly with the input. Each run has
+its own ID, input, state, child Issues and result. `status` reports the
+state (`submitted`, `running`, `blocked`, `completed`, `failed`), the child
+tasks created so far with their states, and the result or error. Dynamic
+workflows have no fixed total.
+
+The SDK serves these commands itself when the installed script starts with
+`submit`, `runs` or `status` arguments, reading the SQLite state directly.
 
 The custom TOML block requires only `name`. Optional `description` describes
 the registration. Optional `repositories` lists `owner/repo` GitHub or
@@ -60,8 +66,7 @@ function once under `if __name__ == "__main__"` to start the service.
 - `agent(..., profile="codex")` selects the Worker profile for that child
   Issue, for example `profile="claude"` or `"qwen-bridge"`. The SDK creates
   the Issue with the matching label, which must exist in the task repository,
-  and confirms it on reconciliation. The default is `"codex"`; the root Issue
-  still requires the `codex` label. The profile is part of the saved call
+  and confirms it on reconciliation. The default is `"codex"`. The profile is part of the saved call
   plan, so changing it on replay halts the run like any other plan change.
   Plans and databases saved before profiles existed continue as `codex`.
 - `parallel` accepts an iterable of agent requests. It returns a list of
@@ -79,7 +84,7 @@ function once under `if __name__ == "__main__"` to start the service.
   JSON-serializable values for inline inputs. The SDK writes these
   references and the output contract into each generated Issue body.
 
-Every task, including root, writes UTF-8 `$LUMIQO_ARTIFACT_DIR/results.jsonl`
+Every child task writes UTF-8 `$LUMIQO_ARTIFACT_DIR/results.jsonl`
 with one JSON value per physical line and a maximum total size of 8 MiB.
 A zero-byte file is a successful empty result. A missing file, blank line
 or invalid record fails verification. A JSON object may declare
@@ -101,11 +106,10 @@ The installer pins the script revision and locks its dependencies. The
 service uses an exclusive SQLite state lock, persists JetStream deliveries
 before ACK, and saves dispatch intents before each Issue POST. The durable
 consumer, database and repository identity stay fixed across service
-restarts. A root execution uses the repository identity and root Issue
-number. Child work is identified by its actual Issue number once confirmed.
+restarts. A run uses the repository identity and its own run number
+(stored as a negative root so it never collides with an Issue number). Child work is identified by its actual Issue number once confirmed.
 
-On restart, an unfinished function runs again from its verified root
-records. The SDK checks each repeated call, including the ordered contents
+On restart, an unfinished function runs again from its saved JSON input. The SDK checks each repeated call, including the ordered contents
 of a parallel group, against the stored plan. It reuses verified results,
 waits for existing Issues, and submits intents that have yet to reach
 the POST boundary. Keep the order, task text and inputs deterministic.
@@ -124,18 +128,28 @@ that case. An operator must reconcile the marker with Gitea and confirm
 whether the request took effect before attempting recovery.
 
 A Worker failure or rejected publication raises `IssueFailed` at the
-await for that Issue. An uncaught `IssueFailed` blocks that root until
-a new Worker event for the same Issue, then replays the root. Retry and
+await for that Issue. An uncaught `IssueFailed` blocks that run until
+a new Worker event for the same Issue, then replays the run. Retry and
 recover the existing Issue using Worker procedures. Verified results remain
 fixed. Older events, duplicate deliveries, and delayed starts from a
 finished attempt cannot replace them. A manual Issue close or absent
 event is insufficient to establish success. If broker history has expired,
 reconcile with the Worker before proceeding.
 
-Use `journalctl -u lumiqot-workflow-script-NAME.service` for the service
-log. Use a new installation name for changed source. Uninstall retains
+Use `lumiqot workflow logs NAME [--run ID]` (or
+`journalctl -u lumiqot-workflow-script-NAME.service`) for the service
+log; entries carry `run=ID`. Use a new installation name for changed source. Uninstall retains
 repositories, Issues, artifacts, and state. Existing v1 installations
 retain their original state and may be uninstalled independently.
+
+## Migration
+
+Databases from earlier releases gain the run columns in place. Root Issues
+created before the upgraded SDK first opened the database still start runs,
+which finish and appear as `issue-N`; later root Issues are ignored, and
+fresh databases admit none. A script already installed keeps its locked SDK
+until reinstalled under a new name. Existing child Issues, results and
+state are unchanged.
 
 ## Tests
 

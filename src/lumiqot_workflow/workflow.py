@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS issues (
 );
 CREATE TABLE IF NOT EXISTS runs (
     root INTEGER PRIMARY KEY, state TEXT NOT NULL DEFAULT 'ready',
-    blocked_issue INTEGER, blocked_event TEXT
+    blocked_issue INTEGER, blocked_event TEXT,
+    input TEXT, created_at REAL, started_at REAL, finished_at REAL, result TEXT, error TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_state ON runs(state);
 CREATE TABLE IF NOT EXISTS calls (
@@ -57,6 +58,14 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS outbox_work ON outbox(number, retry_at);
 """
+
+# Columns added after the first v2 release; existing databases gain them in place.
+MIGRATIONS = {
+    "outbox": {"profile": "TEXT NOT NULL DEFAULT 'codex'"},
+    "runs": {"input": "TEXT", "created_at": "REAL", "started_at": "REAL",
+             "finished_at": "REAL", "result": "TEXT", "error": "TEXT"},
+}
+MAX_INPUT_BYTES = 1024 * 1024
 
 CURRENT_RUN = ContextVar("lumiqot_workflow_run", default=None)
 
@@ -84,6 +93,73 @@ def result_from_json(encoded):
     records = tuple(Record(row["value"], artifact, row["line"], tuple(row["files"]))
                     for row in data["records"])
     return Results(artifact, records)
+
+
+def run_id(root):
+    """Direct runs use negative roots so they never collide with Issue numbers."""
+    return f"run-{-root}" if root < 0 else f"issue-{root}"
+
+
+def parse_run_id(text):
+    match = re.fullmatch(r"(run|issue)-([0-9]{1,15})", text or "")
+    if not match or int(match[2]) < 1:
+        raise ValueError("run IDs look like run-1")
+    return -int(match[2]) if match[1] == "run" else int(match[2])
+
+
+def connect(path, timeout=30):
+    """Open the workflow database, creating the schema and applying column migrations."""
+    path = Path(path)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    db = sqlite3.connect(path, isolation_level="IMMEDIATE", timeout=timeout)
+    db.row_factory = sqlite3.Row
+    try:
+        db.executescript(SCHEMA)
+        for table, columns in MIGRATIONS.items():
+            have = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+            for name, definition in columns.items():
+                if name not in have:
+                    try:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                    except sqlite3.OperationalError:
+                        if name not in {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}:
+                            raise
+        db.commit()
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def submit_run(db, value):
+    """Durably record a new run of the workflow. The service starts it on its next poll."""
+    encoded = snapshot(value)
+    if len(encoded.encode()) > MAX_INPUT_BYTES:
+        raise ValueError("workflow input is larger than 1 MiB")
+    with db:
+        cursor = db.execute(
+            "INSERT INTO runs(root, state, input, created_at) "
+            "SELECT COALESCE(MIN(root), 0) - 1, 'ready', ?, ? FROM runs WHERE root < 0",
+            (encoded, time.time()),
+        )
+        root = cursor.lastrowid
+    return root
+
+
+def _encode(value):
+    if isinstance(value, Results):
+        return {"artifact": asdict(value.artifact), "records": [_encode(row) for row in value]}
+    if isinstance(value, Record):
+        return {"value": value.value, "line": value.line, "files": list(value.files)}
+    raise TypeError("not JSON serializable")
+
+
+def result_value(value):
+    try:
+        return json.dumps(value, default=_encode, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return json.dumps({"repr": repr(value)[:2000]})
 
 
 def input_reference(value):
@@ -168,6 +244,7 @@ class _Run:
         position = self.position
         encoded = snapshot([mode, [call.plan_entry() for call in group]])
         markers = []
+        origin = f"Workflow run {run_id(self.root)}." if self.root < 0 else f"Workflow root #{self.root}."
         with self.db:
             existing = self.db.execute(
                 "SELECT snapshot FROM calls WHERE root=? AND position=?", (self.root, position),
@@ -185,7 +262,7 @@ class _Run:
                     continue
                 title = next(line.strip() for line in call.title.splitlines() if line.strip())[:200]
                 body = (
-                    f"{DIRECTIVE}\n\n{call.title}\n\nWorkflow root #{self.root}.\n\n"
+                    f"{DIRECTIVE}\n\n{call.title}\n\n{origin}\n\n"
                     "Inputs below are JSON. Artifact paths are in the indicated +local repository "
                     "at the specified SHA. If a line is provided, read just that JSONL record. "
                     "Attachment paths are relative to the source Issue's results directory.\n\n"
@@ -209,13 +286,16 @@ class _Run:
                 raise IssueFailed(issue["number"], issue["event_id"], issue["error"])
             await asyncio.sleep(POLL_INTERVAL)
 
-    def finish(self):
+    def finish(self, value=None):
         if self.db.execute(
             "SELECT 1 FROM calls WHERE root=? AND position>=? LIMIT 1", (self.root, self.position),
         ).fetchone():
             raise ReplayMismatch("workflow returned before reaching all saved calls")
         with self.db:
-            self.db.execute("UPDATE runs SET state='done' WHERE root=?", (self.root,))
+            self.db.execute(
+                "UPDATE runs SET state='done', result=?, error=NULL, finished_at=? WHERE root=?",
+                (result_value(value), time.time(), self.root),
+            )
 
 
 async def external(function, *args):
@@ -248,20 +328,18 @@ class Runtime:
         return f"<!-- lumiqot-workflow-root:{self.name} -->"
 
     def _open(self):
-        fd = os.open(self.database, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        db = sqlite3.connect(self.database, isolation_level="IMMEDIATE")
-        db.row_factory = sqlite3.Row
+        db = connect(self.database)
         try:
-            db.executescript(SCHEMA)
-            if "profile" not in {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}:
-                # Databases created before profiles only dispatched codex Issues.
-                db.execute("ALTER TABLE outbox ADD COLUMN profile TEXT NOT NULL DEFAULT 'codex'")
             config = asdict(self.gitea)
             for field in ("login", "tea", "gt", "gt_config_dir", "git_credential_helper"):
                 config.pop(field)
             identity = snapshot([2, self.name, self.stream, self.root_author, config])
+            fresh = db.execute("SELECT 1 FROM settings WHERE key='identity'").fetchone() is None
             with db:
+                # Root Issues created before this cutover still start runs (legacy in-flight work);
+                # a fresh database admits none, because runs are submitted directly.
+                db.execute("INSERT OR IGNORE INTO settings VALUES ('direct_cutover', ?)",
+                           ("0" if fresh else str(time.time()),))
                 db.execute("INSERT OR IGNORE INTO settings VALUES ('identity', ?)", (identity,))
                 db.execute("INSERT OR IGNORE INTO settings VALUES ('since', ?)", (str(time.time()),))
                 if db.execute("SELECT value FROM settings WHERE key='identity'").fetchone()[0] != identity:
@@ -302,7 +380,8 @@ class Runtime:
             created = utc_time(actual["created_at"])
         except (TypeError, KeyError, ValueError):
             raise Retryable("invalid Gitea Issue timestamp") from None
-        if created < math.floor(since) or created > event["recorded_at"]:
+        cutover = float(db.execute("SELECT value FROM settings WHERE key='direct_cutover'").fetchone()[0])
+        if created < math.floor(since) or created > event["recorded_at"] or created >= cutover:
             return
         number = event["issue_number"]
         with db:
@@ -450,19 +529,23 @@ class Runtime:
         root = row["root"]
         run = _Run(self, db, root)
         token = CURRENT_RUN.set(run)
+        with db:
+            db.execute("UPDATE runs SET state='running', started_at=COALESCE(started_at, ?) WHERE root=?",
+                       (time.time(), root))
         try:
-            await callback(result_from_json(row["result"]))
-            run.finish()
+            value = json.loads(row["input"]) if root < 0 else result_from_json(row["result"])
+            run.finish(await callback(value))
         except IssueFailed as exc:
             with db:
-                db.execute("UPDATE runs SET state='blocked', blocked_issue=?, blocked_event=? WHERE root=?",
-                           (exc.number, exc.event, root))
+                db.execute("UPDATE runs SET state='blocked', blocked_issue=?, blocked_event=?, error=? WHERE root=?",
+                           (exc.number, exc.event, str(exc)[:500], root))
             LOG.warning("root_waiting_for_recovery", extra=self._log_fields(root=root, issue=exc.number))
         except sqlite3.Error:
             raise
         except Exception as exc:
             with db:
-                db.execute("UPDATE runs SET state='error' WHERE root=?", (root,))
+                db.execute("UPDATE runs SET state='error', error=?, finished_at=? WHERE root=?",
+                           (f"{error_type(exc)}: {exc}"[:500], time.time(), root))
             LOG.error("root_error", extra=self._log_fields(root=root, error_type=error_type(exc)))
         else:
             LOG.info("root_completed", extra=self._log_fields(root=root))
@@ -475,9 +558,9 @@ class Runtime:
             while not stop.is_set():
                 active = {root: task for root, task in active.items() if not task.done()}
                 rows = db.execute("""
-                    SELECT r.root, i.result FROM runs r JOIN issues i ON i.number=r.root
+                    SELECT r.root, r.input, i.result FROM runs r LEFT JOIN issues i ON i.number=r.root
                     LEFT JOIN issues b ON b.number=r.blocked_issue
-                    WHERE r.state='ready' OR (r.state='blocked' AND b.event_id<>r.blocked_event)
+                    WHERE r.state IN ('ready', 'running') OR (r.state='blocked' AND b.event_id<>r.blocked_event)
                 """).fetchall()
                 for row in rows:
                     root = row["root"]

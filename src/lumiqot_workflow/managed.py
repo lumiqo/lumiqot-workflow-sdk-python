@@ -7,13 +7,14 @@ import logging
 import os
 import re
 import signal
+import sys
 from pathlib import Path
 
 from ._logging import error_type
 from .model import SHA, SLUG, Rejected, Retryable
 from .services import Gitea, command
 from .transport import nats_settings
-from .workflow import Runtime
+from .workflow import Runtime, run_id
 
 
 def _unique_mapping(pairs):
@@ -171,6 +172,13 @@ def _installed_runtime() -> Runtime:
     return workflow
 
 
+def _label_run(record):
+    root = getattr(record, "root", None)
+    if type(root) is int:
+        record.run = run_id(root)
+    return True
+
+
 def workflow(callback):
     """Turn an async workflow function into the installed service entry point."""
     if not asyncio.iscoroutinefunction(callback):
@@ -178,12 +186,16 @@ def workflow(callback):
 
     @functools.wraps(callback)
     def launch():
+        if sys.argv[1:2] in (["submit"], ["runs"], ["status"]):  # control commands
+            from .control import main
+            raise SystemExit(main(sys.argv[1:]))
         handler = logging.StreamHandler()
         handler.setFormatter(logging.Formatter(
             "%(asctime)s %(levelname)s %(name)s %(message)s "
-            "root=%(root)s issue=%(issue)s dispatch=%(task_id)s error=%(error_type)s",
-            defaults={"root": "-", "issue": "-", "task_id": "-", "error_type": "-"},
+            "root=%(root)s run=%(run)s issue=%(issue)s dispatch=%(task_id)s error=%(error_type)s",
+            defaults={"root": "-", "run": "-", "issue": "-", "task_id": "-", "error_type": "-"},
         ))
+        handler.addFilter(_label_run)
         logging.basicConfig(level=logging.INFO, handlers=[handler])
 
         async def serve():

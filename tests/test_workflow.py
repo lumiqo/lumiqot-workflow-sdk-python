@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -8,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from dataclasses import replace
@@ -24,7 +27,10 @@ from lumiqot_workflow.model import (
 )
 from lumiqot_workflow.services import Gitea, validate_definition
 from lumiqot_workflow.transport import bind
-from lumiqot_workflow.workflow import DIRECTIVE, Runtime, _Run, result_from_json
+from lumiqot_workflow import control
+from lumiqot_workflow.workflow import (
+    DIRECTIVE, Runtime, _Run, connect, result_from_json, run_id, submit_run,
+)
 
 DEFINITION = """version: 1
 name: workflow-results
@@ -423,7 +429,7 @@ async def fixture_script(root):
     assert await parallel([]) == []
     followup = await parallel(agent(f"Refine {record['name']}", inputs=[record])
                               for result in findings for record in result)
-    await agent("Write report", inputs=followup)
+    return await agent("Write report", inputs=followup)
 
 
 def run_fixture(root, mode):
@@ -556,11 +562,12 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         def outcome(name, state):
             return one("SELECT outcome FROM events WHERE id=?", name) == (state,)
 
+        state_dir.mkdir()
+        with closing(connect(run.database)) as db:
+            self.assertEqual(run_id(submit_run(db, {"run": "fixture"})), "run-1")
         first = await start("before-post")
-        root_number = tracker.add("Root", f"{run.root_marker}\n{DIRECTIVE}")
-        await publish(root_number, "root-finished", data='{"run":"fixture"}\n')
         self.assertEqual(await asyncio.wait_for(first.wait(), 12), -signal.SIGKILL)
-        self.assertEqual(len(tracker.rows()), 1)
+        self.assertEqual(len(tracker.rows()), 0)
         self.assertEqual(one("SELECT COUNT(*), COUNT(actor) FROM outbox"), (1, 0))
 
         second = await start("after-post")
@@ -600,7 +607,7 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.until(lambda: one("SELECT state FROM runs") == ("done",))
         self.assertTrue(outcome("delayed-old-failure", "ignored"))
-        self.assertEqual(len(tracker.rows()), 7)
+        self.assertEqual(len(tracker.rows()), 6)
         encoded, = one("SELECT result FROM issues WHERE number=?", report)
         result = result_from_json(encoded)
         self.assertEqual(result.artifact.sha, report_event["artifact_commit"]["sha"])
@@ -610,7 +617,12 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         final_process = await start("normal")
         final_process.terminate()
         self.assertEqual(await asyncio.wait_for(final_process.wait(), 8), 0)
-        self.assertEqual(len(tracker.rows()), 7)
+        self.assertEqual(len(tracker.rows()), 6)
+        self.assertEqual(one("SELECT state, error, result FROM runs"),
+                         ("done", None, '{"artifact": {"issue": %d, "issue_repository": "workflow.gitea/tasks", '
+                          '"repository": "%s", "branch": "main", "sha": "%s"}, "records": '
+                          '[{"value": {"files": ["files/report.md"]}, "line": 1, "files": ["files/report.md"]}]}'
+                          % (report, gitea.artifact_identity, result.artifact.sha)))
 
 
 class ReplayTests(unittest.IsolatedAsyncioTestCase):
@@ -703,6 +715,119 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
             db.commit()
         with closing(runtime._open()) as db:
             self.assertEqual(db.execute("SELECT profile FROM outbox").fetchone()[0], "codex")
+
+    async def run_service(self, runtime, callback, until):
+        stop = asyncio.Event()
+        with closing(runtime._open()) as db:
+            task = asyncio.create_task(runtime._runs(db, stop, callback))
+            try:
+                async with asyncio.timeout(10):
+                    while not until(db):
+                        await asyncio.sleep(0.05)
+            finally:
+                stop.set()
+                await task
+
+    def submit(self, runtime, value):
+        with closing(connect(runtime.database)) as db:
+            return submit_run(db, value)
+
+    async def test_direct_runs_without_agents_are_distinct(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("direct-test", root / "db", config(), 20)
+        with closing(runtime._open()):
+            pass
+        first, second = self.submit(runtime, {"n": 1}), self.submit(runtime, [2, "x"])
+        self.assertEqual((run_id(first), run_id(second)), ("run-1", "run-2"))
+        seen = []
+
+        async def callback(value):
+            seen.append(value)
+            if value == [2, "x"]:
+                raise ValueError("boom")
+            return {"echo": value}
+
+        def finished(db):
+            return db.execute("SELECT COUNT(*) FROM runs WHERE state IN ('done','error')").fetchone()[0] == 2
+
+        await self.run_service(runtime, callback, finished)
+        self.assertCountEqual(seen, [{"n": 1}, [2, "x"]])
+        with closing(runtime._open()) as db:
+            rows = {run_id(r["root"]): r for r in db.execute("SELECT * FROM runs")}
+            self.assertEqual((rows["run-1"]["state"], json.loads(rows["run-1"]["result"])),
+                             ("done", {"echo": {"n": 1}}))
+            self.assertEqual(rows["run-2"]["state"], "error")
+            self.assertIn("boom", rows["run-2"]["error"])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 0)
+        # A finished run is not started again after a restart.
+        await self.run_service(runtime, callback, lambda db: False if False else True)
+        self.assertEqual(len(seen), 2)
+
+    async def test_direct_run_dispatches_profiles_once_and_reports_status(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("status-test", root / "db", config(), 20)
+        with closing(runtime._open()):
+            pass
+        first, second = self.submit(runtime, "a"), self.submit(runtime, "b")
+
+        async def callback(value):
+            return await parallel([agent(f"task {value}", inputs=[value]),
+                                   agent(f"review {value}", profile="claude")])
+
+        def planned(db):
+            return db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 4
+
+        await self.run_service(runtime, callback, planned)
+        # Restart: replay must reuse the saved calls instead of adding Issues.
+        await self.run_service(runtime, callback, lambda db: True)
+        with closing(runtime._open()) as db:
+            rows = db.execute("SELECT root, profile, title FROM outbox ORDER BY rowid").fetchall()
+            self.assertEqual(len(rows), 4)
+            self.assertEqual({(r["root"], r["profile"]) for r in rows},
+                             {(first, "codex"), (first, "claude"), (second, "codex"), (second, "claude")})
+            self.assertIn("Workflow run run-1.", db.execute(
+                "SELECT body FROM outbox WHERE root=? LIMIT 1", (first,)).fetchone()[0])
+            db.execute("INSERT INTO issues(number, root, state) VALUES (31, ?, 'started')", (first,))
+            db.execute("UPDATE outbox SET number=31 WHERE root=? AND profile='claude'", (first,))
+            db.commit()
+        out = io.StringIO()
+        with patch.dict(os.environ, {"LUMIQOT_WORKFLOW_STATE_DIR": str(root)}), \
+                patch.object(control, "DATABASE", "db"), contextlib.redirect_stdout(out):
+            self.assertEqual(control.main(["status", "--run", "run-1"]), 0)
+        detail = json.loads(out.getvalue())["run"]
+        self.assertEqual((detail["run_id"], detail["state"], detail["input"]), ("run-1", "running", "a"))
+        self.assertEqual({(c["profile"], c["state"]) for c in detail["children"]},
+                         {("codex", "dispatching"), ("claude", "started")})
+        self.assertEqual(detail["children_by_state"], {"dispatching": 1, "started": 1})
+        out = io.StringIO()
+        with patch.dict(os.environ, {"LUMIQOT_WORKFLOW_STATE_DIR": str(root)}), \
+                patch.object(control, "DATABASE", "db"), contextlib.redirect_stdout(out):
+            self.assertEqual(control.main(["status"]), 0)
+        latest = json.loads(out.getvalue())
+        self.assertEqual(latest["run"]["run_id"], "run-2")
+        self.assertEqual([r["run_id"] for r in latest["runs"]], ["run-2", "run-1"])
+        with patch.dict(os.environ, {"LUMIQOT_WORKFLOW_STATE_DIR": str(root)}), \
+                patch.object(control, "DATABASE", "db"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(control.main(["status", "--run", "run-9"]), 2)
+
+    async def test_legacy_root_admission_only_before_cutover(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("cutover-test", root / "db", config(), 20)
+        event = {"issue_number": 5, "recorded_at": time.time() + 5}
+        actual = issue(5, f"{DIRECTIVE}\n{runtime.root_marker}", 20, stamp(1))
+        with closing(runtime._open()) as db:  # fresh database: no root Issue starts a run
+            runtime._admit(db, event, actual)
+            self.assertIsNone(db.execute("SELECT 1 FROM issues").fetchone())
+            self.assertEqual(db.execute("SELECT value FROM settings WHERE key='direct_cutover'").fetchone()[0], "0")
+            # Database created by an earlier SDK: in-flight roots created before the upgrade continue.
+            db.execute("DELETE FROM settings WHERE key='direct_cutover'")
+            db.commit()
+        with closing(runtime._open()) as db:
+            cutover = float(db.execute("SELECT value FROM settings WHERE key='direct_cutover'").fetchone()[0])
+            self.assertGreater(cutover, 0)
+            db.execute("UPDATE settings SET value=? WHERE key='direct_cutover'", (str(time.time() + 600),))
+            runtime._admit(db, event, actual)
+            self.assertEqual(db.execute("SELECT number, root FROM issues").fetchall()[0][:], (5, 5))
 
     async def test_unconfirmed_request_is_never_reposted(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
