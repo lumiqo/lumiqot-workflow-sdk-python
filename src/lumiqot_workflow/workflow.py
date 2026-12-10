@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ._logging import error_type, event_id
 from .model import (
-    ARTIFACT_KIND, OUTPUT_INSTRUCTIONS, Artifact, Record, Rejected, Results,
+    ARTIFACT_KIND, ARTIFACT_READER, OUTPUT_INSTRUCTIONS, Artifact, Record, Rejected, Results,
     Retryable, decode_event, utc_time,
 )
 from .services import has_label, issue_author, issue_lines
@@ -219,14 +219,25 @@ async def _single(call):
     return await run.wait(marker)
 
 
-async def parallel(calls: Iterable[_AgentCall]) -> list[Results]:
-    """Dispatch a group of agent requests and return one Results per request, in order."""
+async def _outcome(run, marker):
+    try:
+        return await run.wait(marker)
+    except IssueFailed as failure:
+        return failure
+
+
+async def parallel(calls: Iterable[_AgentCall]) -> list[Results | IssueFailed]:
+    """Dispatch a group of agent requests and wait for every child outcome.
+
+    Returns one entry per request, in order: Results, or the IssueFailed of a child that
+    failed (returned as a value, not raised; raise it to block the run for recovery).
+    Unexpected errors and cancellation still propagate."""
     group = list(calls)
     if any(not isinstance(call, _AgentCall) for call in group):
         raise TypeError("parallel expects requests produced by agent")
     run = _current_run()
     markers = run.plan(group, mode="parallel")
-    tasks = [asyncio.create_task(run.wait(marker)) for marker in markers]
+    tasks = [asyncio.create_task(_outcome(run, marker)) for marker in markers]
     try:
         return await asyncio.gather(*tasks)
     finally:
@@ -528,10 +539,14 @@ class Runtime:
             for task in active.values():
                 task.cancel()
 
+    async def _read_attachment(self, artifact, name):
+        return await external(self.gitea.read_file, artifact, name)
+
     async def _run_root(self, db, callback, row):
         root = row["root"]
         run = _Run(self, db, root)
         token = CURRENT_RUN.set(run)
+        reader_token = ARTIFACT_READER.set(self._read_attachment)
         with db:
             db.execute("UPDATE runs SET state='running', started_at=COALESCE(started_at, ?) WHERE root=?",
                        (time.time(), root))
@@ -553,6 +568,7 @@ class Runtime:
         else:
             LOG.info("root_completed", extra=self._log_fields(root=root))
         finally:
+            ARTIFACT_READER.reset(reader_token)
             CURRENT_RUN.reset(token)
 
     async def _runs(self, db, stop, callback):

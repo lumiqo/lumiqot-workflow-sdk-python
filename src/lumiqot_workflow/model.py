@@ -1,5 +1,6 @@
 import json
 import re
+from contextvars import ContextVar
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,6 +10,7 @@ from pathlib import PurePosixPath
 PREFIX = "lumiqo.events.issue."
 FILTER = PREFIX + "*"
 MAX_ARTIFACT_READ_BYTES = 8 * 1024 * 1024
+MAX_ATTACHMENT_READ_BYTES = 64 * 1024 * 1024
 ARTIFACT_KIND = "workflow-results"
 RESULTS_PATH = "results.jsonl"
 OUTPUT_INSTRUCTIONS = (
@@ -21,6 +23,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 ARTIFACT_TYPE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 SLUG = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+
+
+# Set by the runtime while a workflow runs; reads one attachment at an exact artifact commit.
+ARTIFACT_READER = ContextVar("lumiqot_artifact_reader", default=None)
 
 
 class Retryable(RuntimeError):
@@ -75,6 +81,18 @@ class Record:
 
     def __getitem__(self, key):
         return self.value[key]
+
+    async def read_file(self, path):
+        """Return a referenced attachment as bytes, read at this artifact's exact commit SHA.
+
+        path must be one of `files` (for example "files/report.md"). Nothing is read from the
+        latest branch and no checkout is required."""
+        if not isinstance(path, str) or path not in self.files:
+            raise ValueError("path is not an attachment listed in this record's files")
+        reader = ARTIFACT_READER.get()
+        if reader is None:
+            raise RuntimeError("read_file is only available while a workflow is running")
+        return await reader(self.artifact, path)
 
 
 @dataclass(frozen=True)

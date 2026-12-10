@@ -21,7 +21,7 @@ from unittest.mock import patch
 import nats
 from nats.aio.msg import Msg
 
-from lumiqot_workflow import Artifact, agent, parallel, workflow
+from lumiqot_workflow import Artifact, IssueFailed, agent, parallel, workflow
 from lumiqot_workflow.model import (
     ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, PREFIX, Rejected, Retryable, parse_records,
 )
@@ -210,6 +210,28 @@ class ArtifactTests(unittest.TestCase):
                 bad = self.commit(artifacts)
                 with self.assertRaisesRegex(Rejected, "non-regular"):
                     gitea.verify(42, {**commit, "sha": bad})
+
+    def test_read_file_uses_exact_published_sha(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = Path(tmp) / "artifact"
+            sha = self.repository(artifacts, {
+                "results/42/results.jsonl": '{"files":["files/report.md"]}\n',
+                "results/42/files/report.md": "old",
+                "results/43/files/lfs.md": "version https://git-lfs.github.com/spec/v1\n",
+            })
+            (artifacts / "results/42/files/report.md").write_text("new")
+            self.commit(artifacts)
+            gitea = config()
+            published = Artifact(42, gitea.worker_repository, gitea.artifact_identity, "main", sha)
+            with patch.object(Gitea, "identity", return_value=str(artifacts)):
+                self.assertEqual(gitea.read_file(published, "files/report.md"), b"old")
+                for name in ("results.jsonl", "files/../results.jsonl", "files/missing.md"):
+                    with self.subTest(name=name), self.assertRaises(Rejected):
+                        gitea.read_file(published, name)
+                with self.assertRaises(Rejected):
+                    gitea.read_file(replace(published, issue=43), "files/lfs.md")
+                with self.assertRaises(Retryable):  # unpublished SHA is never read
+                    gitea.read_file(replace(published, sha="c" * 40), "files/report.md")
 
     def test_checks_pinned_definition_and_task_branch_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,6 +446,9 @@ class TrackerFixture:
 async def fixture_script(root):
     targets = await agent("Enumerate products", inputs=[root])
     findings = await parallel(agent(f"Inspect {target['name']}", inputs=[target]) for target in targets)
+    for outcome in findings:
+        if isinstance(outcome, IssueFailed):
+            raise outcome
     if not any(findings):
         raise AssertionError("fixture expected a nonempty map")
     assert await parallel([]) == []
@@ -809,6 +834,201 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"LUMIQOT_WORKFLOW_STATE_DIR": str(root)}), \
                 patch.object(control, "DATABASE", "db"), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(control.main(["status", "--run", "run-9"]), 2)
+
+    def finish_children(self, db, outcomes, number=100):
+        """Give each outbox row an Issue and set its state; outcomes maps index to state."""
+        rows = db.execute("SELECT marker FROM outbox ORDER BY rowid").fetchall()
+        if len(rows) < len(outcomes):
+            return False
+        for index, state in outcomes.items():
+            n = number + index
+            if db.execute("SELECT 1 FROM issues WHERE number=?", (n,)).fetchone():
+                db.execute("UPDATE issues SET state=?, result=?, error=?, event_id=? WHERE number=?",
+                           (state, self.result(n) if state == "verified" else None,
+                            "boom" if state == "failed" else None, f"{state}-{n}", n))
+            else:
+                db.execute("INSERT INTO issues(number, root, state, result, error, event_id) "
+                           "VALUES (?, 1, ?, ?, ?, ?)",
+                           (n, state, self.result(n) if state == "verified" else None,
+                            "boom" if state == "failed" else None, f"{state}-{n}"))
+                db.execute("UPDATE outbox SET number=? WHERE marker=?", (n, rows[index]["marker"]))
+        db.commit()
+        return True
+
+    def result(self, number):
+        return json.dumps({"artifact": {"issue": number, "issue_repository": "r", "repository": "a",
+                                        "branch": "main", "sha": "b" * 40},
+                           "records": [{"value": number, "line": 1, "files": []}]})
+
+    async def parallel_run(self, callback, outcomes, until):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("failure-test", root / "db", config(), 20)
+        with closing(runtime._open()):
+            pass
+        run = self.submit(runtime, None)
+        state = {"fed": False}
+
+        def step(db):
+            if not state["fed"]:
+                state["fed"] = self.finish_children(db, outcomes)
+            return until(db)
+
+        await self.run_service(runtime, callback, step)
+        return runtime, run
+
+    async def test_parallel_returns_ordered_mixed_outcomes_after_all_finish(self):
+        seen = []
+
+        async def callback(_):
+            outcomes = await parallel([agent("a"), agent("b"), agent("c")])
+            seen.extend(outcomes)
+            return [type(o).__name__ for o in outcomes]
+
+        runtime, _ = await self.parallel_run(
+            callback, {2: "verified", 0: "failed", 1: "verified"},
+            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "done")
+        self.assertIsInstance(seen[0], IssueFailed)
+        self.assertEqual(seen[0].number, 100)
+        self.assertEqual([seen[1][0].value, seen[2][0].value], [101, 102])
+        with closing(runtime._open()) as db:
+            self.assertEqual(json.loads(db.execute("SELECT result FROM runs").fetchone()[0]),
+                             ["IssueFailed", "Results", "Results"])
+
+    async def test_parallel_waits_for_remaining_children(self):
+        events = []
+
+        async def callback(_):
+            outcomes = await parallel([agent("a"), agent("b")])
+            events.append("returned")
+            return len(outcomes)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("wait-test", root / "db", config(), 20)
+        with closing(runtime._open()):
+            pass
+        self.submit(runtime, None)
+        step = {"phase": 0}
+
+        def until(db):
+            rows = db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+            if step["phase"] == 0 and rows == 2:
+                self.finish_children(db, {0: "failed", 1: "started"})
+                step["phase"] = 1
+                step["at"] = time.monotonic()
+            elif step["phase"] == 1 and time.monotonic() - step["at"] > 1:
+                # The failed child alone must not release the group.
+                self.assertEqual(events, [])
+                self.finish_children(db, {1: "verified"})
+                step["phase"] = 2
+            return step["phase"] == 2 and bool(events)
+
+        await self.run_service(runtime, callback, until)
+        self.assertEqual(events, ["returned"])
+
+    async def test_parallel_all_failures_are_values(self):
+        async def callback(_):
+            outcomes = await parallel([agent("a"), agent("b")])
+            return [o.number for o in outcomes if isinstance(o, IssueFailed)]
+
+        runtime, _ = await self.parallel_run(
+            callback, {0: "failed", 1: "rejected"},
+            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "done")
+        with closing(runtime._open()) as db:
+            self.assertEqual(json.loads(db.execute("SELECT result FROM runs").fetchone()[0]), [100, 101])
+
+    async def test_explicit_reraise_blocks_then_recovery_replays(self):
+        async def callback(_):
+            outcomes = await parallel([agent("a"), agent("b")])
+            for outcome in outcomes:
+                if isinstance(outcome, IssueFailed):
+                    raise outcome
+            return "ok"
+
+        runtime, _ = await self.parallel_run(
+            callback, {0: "verified", 1: "failed"},
+            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "blocked")
+        with closing(runtime._open()) as db:
+            row = db.execute("SELECT * FROM runs").fetchone()
+            self.assertEqual((row["blocked_issue"], row["blocked_event"]), (101, "failed-101"))
+            # A new Worker event for the recovered Issue replays the run with current state.
+            db.execute("UPDATE issues SET state='verified', result=?, error=NULL, event_id='ok' "
+                       "WHERE number=101", (self.result(101),))
+            db.commit()
+        await self.run_service(runtime, callback, lambda db: db.execute(
+            "SELECT state FROM runs").fetchone()[0] == "done")
+        with closing(runtime._open()) as db:
+            self.assertEqual(json.loads(db.execute("SELECT result FROM runs").fetchone()[0]), "ok")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2)
+
+    async def test_single_agent_still_raises_and_blocks(self):
+        async def callback(_):
+            return await agent("a")
+
+        runtime, _ = await self.parallel_run(
+            callback, {0: "failed"},
+            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "blocked")
+
+    async def test_parallel_propagates_unexpected_errors(self):
+        async def callback(_):
+            await parallel([agent("a"), agent("b")])
+
+        runtime, _ = await self.parallel_run(
+            callback, {0: "verified", 1: "verified"},
+            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "done")
+        # Corrupt result JSON is an unexpected internal error, not an IssueFailed value.
+        async def broken(_):
+            await parallel([agent("c")])
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("error-test", root / "db", config(), 20)
+        with closing(runtime._open()):
+            pass
+        self.submit(runtime, None)
+
+        def until(db):
+            if db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1 and not db.execute(
+                    "SELECT 1 FROM issues").fetchone():
+                db.execute("INSERT INTO issues(number, root, state, result) VALUES (7, 1, 'verified', 'not json')")
+                db.execute("UPDATE outbox SET number=7")
+                db.commit()
+            return db.execute("SELECT state FROM runs").fetchone()[0] == "error"
+
+        await self.run_service(runtime, broken, until)
+        with closing(runtime._open()) as db:
+            self.assertIn("Expecting value", db.execute("SELECT error FROM runs").fetchone()[0])
+
+    async def test_record_read_file_in_workflow(self):
+        calls = []
+
+        def read_file(self, artifact, name):
+            calls.append((artifact.sha, artifact.issue, name))
+            return b"data"
+
+        files_result = json.dumps({"artifact": {"issue": 100, "issue_repository": "r", "repository": "a",
+                                                "branch": "main", "sha": "d" * 40},
+                                   "records": [{"value": {}, "line": 1, "files": ["files/x.txt"]}]})
+        out = []
+
+        async def callback(_):
+            results = await agent("a")
+            out.append(await results[0].read_file("files/x.txt"))
+            with self.assertRaises(ValueError):
+                await results[0].read_file("files/other.txt")
+            return "ok"
+
+        with patch.object(Gitea, "read_file", read_file):
+            runtime, _ = await self.parallel_run(
+                callback, {}, lambda db: self.feed_single(db, files_result)
+                or db.execute("SELECT state FROM runs").fetchone()[0] == "done")
+        self.assertEqual(out, [b"data"])
+        self.assertEqual(calls, [("d" * 40, 100, "files/x.txt")])
+
+    def feed_single(self, db, result):
+        if db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1 and not db.execute(
+                "SELECT 1 FROM issues").fetchone():
+            db.execute("INSERT INTO issues(number, root, state, result) VALUES (100, 1, 'verified', ?)", (result,))
+            db.execute("UPDATE outbox SET number=100")
+            db.commit()
 
     def test_submit_binds_run_to_revision(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
