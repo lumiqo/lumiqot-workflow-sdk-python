@@ -141,11 +141,14 @@ class Gitea:
             raise Retryable("invalid Gitea user response")
         return actor
 
-    def codex_label(self):
+    def profile_label(self, profile):
         for label in self.pages(f"{self.endpoint}/labels"):
-            if label.get("name") == "codex" and type(label.get("id")) is int and label["id"] > 0:
+            if label.get("name") == profile and type(label.get("id")) is int and label["id"] > 0:
                 return label["id"]
-        raise Retryable("codex label unavailable")
+        raise Retryable(f"{profile} label unavailable")
+
+    def codex_label(self):
+        return self.profile_label("codex")
 
     def matching_issues(self, marker, actor):
         self.identity(self.task_repo, self.task_repo_id)

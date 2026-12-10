@@ -632,6 +632,78 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
                 replay.finish()
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2)
 
+    async def test_profile_defaults_replays_and_dispatches_label(self):
+        with self.assertRaises(ValueError):
+            agent("x", profile="")
+        with self.assertRaises(ValueError):
+            agent("x", profile="bad label")
+        self.assertEqual(agent("x").profile, "codex")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("profile-test", root / "db", config(), 20)
+        with closing(runtime._open()) as db:
+            run = _Run(runtime, db, 1)
+            default, custom = run.plan([agent("one"), agent("two", profile="claude")], mode="parallel")
+            saved = db.execute("SELECT snapshot FROM calls").fetchone()[0]
+            self.assertNotIn("codex", saved)  # default plans keep their pre-profile shape
+            profiles = {r["marker"]: r["profile"] for r in db.execute("SELECT * FROM outbox")}
+            self.assertEqual(profiles, {default: "codex", custom: "claude"})
+        with closing(runtime._open()) as db:
+            replay = _Run(runtime, db, 1)
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                replay.plan([agent("one"), agent("two")], mode="parallel")
+            with self.assertRaisesRegex(RuntimeError, "differs"):
+                replay.plan([agent("one", profile="claude"), agent("two", profile="claude")], mode="parallel")
+            self.assertEqual(replay.plan([agent("one"), agent("two", profile="claude")], mode="parallel"),
+                             [default, custom])
+            for marker, profile, label in ((default, "codex", 7), (custom, "claude", 9)):
+                row = db.execute("SELECT * FROM outbox WHERE marker=?", (marker,)).fetchone()
+                created = {}
+
+                def create(_self, title, body, label_id, created=created):
+                    created["label"] = label_id
+                    return 40 + label_id
+
+                def actual(_self, number, marker=marker, profile=profile):
+                    return {"number": number, "body": f"{DIRECTIVE}\n{marker}", "user": {"id": 20},
+                            "labels": [{"name": profile}]}
+
+                with (
+                    patch.object(Gitea, "actor", return_value=20),
+                    patch.object(Gitea, "matching_issues", return_value=None),
+                    patch.object(Gitea, "check_definition"),
+                    patch.object(Gitea, "codex_label", return_value=7),
+                    patch.object(Gitea, "profile_label", return_value=9) as lookup,
+                    patch.object(Gitea, "create", autospec=True, side_effect=create),
+                    patch.object(Gitea, "issue", autospec=True, side_effect=actual),
+                ):
+                    await runtime._dispatch(db, row)
+                self.assertEqual(created["label"], label)
+                self.assertEqual(lookup.called, profile != "codex")
+            # A child lacking the selected profile label is not confirmed.
+            wrong = db.execute("SELECT * FROM outbox WHERE marker=?", (custom,)).fetchone()
+            with (
+                patch.object(Gitea, "actor", return_value=20),
+                patch.object(Gitea, "matching_issues", return_value=50),
+                patch.object(Gitea, "issue", return_value={
+                    "number": 50, "body": f"{DIRECTIVE}\n{custom}", "user": {"id": 20},
+                    "labels": [{"name": "codex"}]}),
+            ):
+                with self.assertRaisesRegex(Retryable, "cannot confirm"):
+                    await runtime._dispatch(db, wrong)
+
+    async def test_legacy_database_migrates_outbox_profile(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("legacy-test", root / "db", config(), 20)
+        with closing(runtime._open()) as db:
+            db.execute("DROP TABLE outbox")
+            db.execute("""CREATE TABLE outbox (
+                marker TEXT PRIMARY KEY, root INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+                actor INTEGER, number INTEGER UNIQUE, retry_at REAL NOT NULL DEFAULT 0, last_error TEXT)""")
+            db.execute("INSERT INTO outbox(marker, root, title, body) VALUES ('m', 1, 't', 'b')")
+            db.commit()
+        with closing(runtime._open()) as db:
+            self.assertEqual(db.execute("SELECT profile FROM outbox").fetchone()[0], "codex")
+
     async def test_unconfirmed_request_is_never_reposted(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runtime = Runtime("replay-test", root / "db", config(), 20)

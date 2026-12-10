@@ -57,6 +57,13 @@ function once under `if __name__ == "__main__"` to start the service.
   one Issue, or pass requests to `await parallel(...)`. Each call returns
   verified `Results` for one Issue. A `for` loop or multiple parallel groups
   can use the same artifact contract throughout.
+- `agent(..., profile="codex")` selects the Worker profile for that child
+  Issue, for example `profile="claude"` or `"qwen-bridge"`. The SDK creates
+  the Issue with the matching label, which must exist in the task repository,
+  and confirms it on reconciliation. The default is `"codex"`; the root Issue
+  still requires the `codex` label. The profile is part of the saved call
+  plan, so changing it on replay halts the run like any other plan change.
+  Plans and databases saved before profiles existed continue as `codex`.
 - `parallel` accepts an iterable of agent requests. It returns a list of
   `Results` in input order, even if Issue numbering or completion order
   differs. An empty group returns `[]`. The service bounds concurrent Issue
