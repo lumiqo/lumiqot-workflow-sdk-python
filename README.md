@@ -74,9 +74,12 @@ function once under `if __name__ == "__main__"` to start the service.
   and confirms it on reconciliation. The default is `"codex"`. The profile is part of the saved call
   plan, so changing it on replay halts the run like any other plan change.
   Plans and databases saved before profiles existed continue as `codex`.
-- `parallel` accepts an iterable of agent requests. It returns a list of
-  `Results` in input order, even if Issue numbering or completion order
-  differs. An empty group returns `[]`. The service bounds concurrent Issue
+- `parallel` accepts an iterable of agent requests. It always waits for every
+  child outcome and returns a `list[Results | IssueFailed]` in input order,
+  even if Issue numbering or completion order differs. A failed child is a
+  returned `IssueFailed` value, not an exception (there is no
+  `return_exceptions` option). Unexpected internal exceptions and
+  cancellation still propagate. See "Parallel failures" below. An empty group returns `[]`. The service bounds concurrent Issue
   submissions. Worker scheduling for the shared repository still applies.
 - `Results` is a sequence, including when empty. `len(results)` is the
   number of JSONL records. A `Record` exposes `value` for any JSON value,
@@ -84,6 +87,21 @@ function once under `if __name__ == "__main__"` to start the service.
   one-based `line` and any `files`. Both `Results.artifact` and
   `Record.artifact` give the source repository and Issue number, plus
   the companion repository, branch, verified SHA and JSONL path.
+- `await record.read_file("files/report.md")` returns a listed attachment as
+  `bytes`. It reads from the published companion repository at the exact
+  artifact commit SHA, reusing the verification fetch, so it never sees the
+  latest branch and needs no checkout. The path must be one of
+  `record.files`, otherwise `ValueError`. It works inside the workflow
+  function (up to 64 MiB per file; Git LFS pointers are rejected).
+
+  ```python
+  import csv, io
+
+  results = await agent("Export the table as files/table.csv and list it in files")
+  data = await results[0].read_file("files/table.csv")
+  rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
+  ```
+
 - Pass `Results` as an input to reference the whole JSONL file. Pass a
   `Record` to reference one line and its attachments. Pass ordinary
   JSON-serializable values for inline inputs. The SDK writes these
@@ -211,7 +229,7 @@ that case. An operator must reconcile the marker with Gitea and confirm
 whether the request took effect before attempting recovery.
 
 A Worker failure or rejected publication raises `IssueFailed` at the
-await for that Issue. An uncaught `IssueFailed` blocks that run until
+await for that Issue (`IssueFailed` is exported from `lumiqot_workflow`). An uncaught `IssueFailed` blocks that run until
 a new Worker event for the same Issue, then replays the run. Retry and
 recover the existing Issue using Worker procedures. Verified results remain
 fixed. Older events, duplicate deliveries, and delayed starts from a
@@ -230,6 +248,26 @@ is rejected while any run is `submitted`, `running` or `blocked`; resubmitting t
 same revision is always allowed. Uninstall retains
 repositories, Issues, artifacts, and state. Existing v1 installations
 retain their original state and may be uninstalled independently.
+
+## Parallel failures
+
+Behavior change: `parallel` no longer raises on the first child failure.
+It waits for all children and returns `Results` or `IssueFailed` per slot.
+Code that passed the list straight on must now check for failures:
+
+```python
+outcomes = await parallel(agent(f"Research {t['name']}", inputs=[t]) for t in targets)
+for outcome in outcomes:
+    if isinstance(outcome, IssueFailed):
+        raise outcome  # require every child to succeed; blocks the run for recovery
+```
+
+A single `await agent()` is unchanged and raises `IssueFailed`. Failed
+outcomes are not frozen or saved: on replay the SDK reads each child's
+current state. Once a failed child is recovered, replay sees its new
+results, which may take a different branch than the earlier run. The saved
+dispatch plan is not altered, so a changed plan stops with the existing
+`ReplayMismatch` error.
 
 ## Migration
 

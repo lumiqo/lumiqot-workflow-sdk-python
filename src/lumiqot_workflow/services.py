@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from .model import (
-    ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, RESULTS_PATH, Artifact,
+    ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, MAX_ATTACHMENT_READ_BYTES, RESULTS_PATH, Artifact,
     Rejected, Retryable, SHA, SLUG, parse_records, relative_path,
 )
 
@@ -184,6 +184,29 @@ class Gitea:
         if check_head and regular_blob(git, "FETCH_HEAD", path) != data:
             raise Rejected("task branch definition differs from pinned revision")
         validate_definition(data)
+
+    def read_file(self, artifact, name):
+        """Read one attachment of an Issue's results at the artifact's exact commit SHA."""
+        if (artifact.repository != self.artifact_identity or artifact.branch != self.artifact_branch
+                or not SHA.fullmatch(artifact.sha)):
+            raise Rejected("invalid artifact commit")
+        try:
+            path = relative_path(name)
+        except ValueError:
+            raise Rejected("invalid attachment path") from None
+        if len(path.parts) < 2 or path.parts[0] != "files":
+            raise Rejected("invalid attachment path")
+        url = self.identity(self.artifact_repo, self.artifact_repo_id)
+        with TemporaryDirectory() as tmp:
+            git = fetch_git(Path(tmp) / "artifact.git", url, self.artifact_branch,
+                            artifact.sha, self._git_helper())
+            object_id = regular_blob_id(git, artifact.sha, f"results/{artifact.issue}/{name}")
+            if blob_size(git, object_id) > MAX_ATTACHMENT_READ_BYTES:
+                raise Rejected("attachment is too large to read")
+            content = git_blob(git, object_id)
+        if content.startswith(LFS_POINTER):
+            raise Rejected("Git LFS pointer requires materialization")
+        return content
 
     def verify(self, number, commit):
         sha = commit.get("sha", "")
