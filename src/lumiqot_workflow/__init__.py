@@ -2,6 +2,10 @@
 
 from .managed import workflow
 from .model import Artifact, Record, Results
-from .workflow import IssueFailed, agent, parallel
+from .program import ProgramError, ProgramResult
+from .workflow import IssueFailed, ReplayMismatch, agent, invoke, parallel, promote
 
-__all__ = ["Artifact", "IssueFailed", "Record", "Results", "agent", "parallel", "workflow"]
+__all__ = [
+    "Artifact", "IssueFailed", "ProgramError", "ProgramResult", "Record", "ReplayMismatch", "Results",
+    "agent", "invoke", "parallel", "promote", "workflow",
+]

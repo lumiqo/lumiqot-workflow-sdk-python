@@ -83,6 +83,9 @@ class Results(Sequence[Record]):
 
     artifact: Artifact
     records: tuple[Record, ...]
+    # Worker job that produced the Issue's completed event. None when it is unknown
+    # (a result stored by an older SDK whose event is no longer in the ledger).
+    job_id: str | None = None
 
     def __len__(self):
         return len(self.records)

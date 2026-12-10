@@ -105,6 +105,84 @@ companion branch and validates the output in Python. The pinned
 which declares one results file and an empty JSON schema. The SDK checks
 that the task branch still uses the pinned definition before dispatch.
 
+## Research loops: branches, invoke and promote
+
+```python
+from lumiqot_workflow import workflow, agent, invoke, promote
+
+@workflow
+async def main(theme):
+    history = []
+    for i in range(20):
+        candidate = await agent(
+            f"Try to improve performance of {theme}",
+            inputs=history,
+            branch=f"research/trial-{i:03d}",
+        )
+        result = await invoke(
+            job_id=candidate.job_id,
+            cwd_repository="lumiqo/jsonlf",
+            command=["bash", "benchmark.sh"],
+        )
+        history.append(result)
+        if result.passed:
+            published = await promote(candidate_id=result.id, target_branch="main")
+            if published.status != "promoted":
+                return published
+    return history
+```
+
+The same example is in [examples/research_loop.py](examples/research_loop.py). These calls wrap the
+Worker Program CLI (`invoke`, `promote`, `program-status`; see the Worker's `docs/PROGRAM_WORKER.md`).
+The Worker must run in `-mode poll`, which creates `<state_dir>/program.sock`. The SDK reuses the Worker
+executable and config from the installation, and runs the CLI as an asynchronous subprocess with JSON on
+stdin/stdout. A workflow can use `invoke` with `repository=` and no `agent()` at all.
+
+- `agent(..., branch="research/trial-001")` adds `/ai branch research/trial-001` to the child Issue. The
+  Worker creates a missing branch. Omit it for the previous behaviour; plans and markers saved without
+  a branch are unchanged. A different branch on replay is a `ReplayMismatch`.
+- `Results.job_id` is the `job_id` of the Worker's completed event, saved with the result and restored on
+  replay. For results saved before this release it is recovered from the stored event; if that is not
+  available it is `None`, and `invoke(job_id=None, ...)` then needs `repository=`.
+- `invoke(*, job_id=None, repository=None, branch=..., revisions=..., cwd_repository=None, cwd=".", command,
+  stdin="", timeout_seconds=900)` follows the Worker input: exactly one of `job_id` or `repository`;
+  `branch` and `revisions` (alias to full commit SHA) are options of the repository form; `branch`
+  defaults to `main` in the Worker. `cwd_repository` is passed through as given (canonical name or
+  workspace alias). The SDK generates `request_id`. Invalid arguments raise `ValueError` before anything is
+  recorded. `invoke` does not create a missing branch, and runs no AI. Dependency installation is part of your command.
+- `promote(*, candidate_id, target_branch="main")` takes the `id` of a `passed` ProgramResult. The target
+  branch must already exist in every upstream write repository. Worker resolves and pins the target SHAs,
+  fast-forwards, and recovers partial publication. The SDK never abandons one automatically.
+
+`ProgramResult` fields: `id`, `status`, `passed` (`status == "passed"`), `exit_code`, `stdout`, `stderr`,
+`directory`, `members`, `logs_truncated` and `raw` (the complete Worker JSON). Fields the Worker did not
+return for a status (for example `exit_code` of a promotion or an interrupted program) are `None`, or an
+empty tuple for `members`. `to_json()` returns `raw`, and `ProgramResult.from_json(...)` rebuilds the value,
+so results can be returned from a workflow and serialized like `Results`. Statuses `passed`, `failed`,
+`timed_out`, `promoted`, `partial`, `rejected`, `interrupted`, `blocked`, `error` and `abandoned` are all
+returned, not raised. `partial` means some repositories may be published: check `members` and `raw`,
+resolve it with Worker procedures, and do not treat it as an ordinary failed check.
+
+Passing a `ProgramResult` in `agent(inputs=[...])` writes a JSON reference into the Issue: the status,
+exit code, members, `directory`, the paths of `stdout.log`, `stderr.log`, `members.json` and `output/` under
+that directory (on the Worker host), and the last 4 KiB of each log inline. Full logs and artifacts
+stay on the Worker; the Worker does not garbage-collect them.
+
+Persistence and recovery: invoke/promote occupy a position in the same call plan as `agent` and
+`parallel` (which is unchanged). The input is recorded before the CLI is called; a different input or call
+kind at that position raises `ReplayMismatch`. The `request_id` is `inv-` or `pro-` plus 48 hex digits of
+a SHA-256 over workflow name, task repository ID, definition SHA, run root, call position and kind, so it
+is stable across restarts and unique across workflows. The terminal result is saved in the `programs`
+table (added to existing databases automatically) and reused on replay; nothing is run or published again.
+If the Worker rejects a request because a Program is running, a repository is in use, or it is draining or
+not yet listening, or if the CLI/RPC connection drops, the SDK first asks `program-status` for that ID
+and otherwise resends the same request with the same ID after a short wait. It never invents a new ID.
+Statuses `preparing`, `running` and `publishing` are followed by polling `program-status`.
+A CLI failure whose exit code is 2 (bad input), or any other diagnostic that is not a result and not
+a recognizable busy/connection condition, raises `ProgramError` (with `exit_code` and `diagnostic`); the
+call is not saved, so a restart or recovery resends the same ID. Retryable conditions are recognized by
+the CLI's stderr text, because the Worker exit code 3 covers both.
+
 ## Restart and recovery
 
 The installer pins the script revision and locks its dependencies. The

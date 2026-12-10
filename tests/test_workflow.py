@@ -620,7 +620,7 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(tracker.rows()), 6)
         self.assertEqual(one("SELECT state, error, result FROM runs"),
                          ("done", None, '{"artifact": {"issue": %d, "issue_repository": "workflow.gitea/tasks", '
-                          '"repository": "%s", "branch": "main", "sha": "%s"}, "records": '
+                          '"repository": "%s", "branch": "main", "sha": "%s"}, "job_id": "job", "records": '
                           '[{"value": {"files": ["files/report.md"]}, "line": 1, "files": ["files/report.md"]}]}'
                           % (report, gitea.artifact_identity, result.artifact.sha)))
 

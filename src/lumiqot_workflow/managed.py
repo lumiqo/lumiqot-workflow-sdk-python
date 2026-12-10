@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ._logging import error_type
 from .model import SHA, SLUG, Rejected, Retryable
+from .program import WorkerCli
 from .services import Gitea, command
 from .transport import nats_settings
 from .workflow import Runtime, run_id
@@ -156,6 +157,7 @@ def _installed_runtime() -> Runtime:
                   artifact_repo_id=entry["id"], artifact_identity=entry["name"], definition_sha=sha, **cli)
     workflow = Runtime(name, state_dir / "workflow-v2.sqlite3", gitea, config["root_author"])
     workflow._notify_systemd = True
+    workflow.program_cli = WorkerCli(worker, worker_config)
     try:
         gitea.identity(slug, task_id)
         if gitea.actor() != config["root_author"]:
