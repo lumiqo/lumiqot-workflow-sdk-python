@@ -63,7 +63,8 @@ CREATE INDEX IF NOT EXISTS outbox_work ON outbox(number, retry_at);
 MIGRATIONS = {
     "outbox": {"profile": "TEXT NOT NULL DEFAULT 'codex'"},
     "runs": {"input": "TEXT", "created_at": "REAL", "started_at": "REAL",
-             "finished_at": "REAL", "result": "TEXT", "error": "TEXT"},
+             "finished_at": "REAL", "result": "TEXT", "error": "TEXT",
+             "revision": "INTEGER", "source_sha256": "TEXT", "lock_sha256": "TEXT"},
 }
 MAX_INPUT_BYTES = 1024 * 1024
 
@@ -132,16 +133,18 @@ def connect(path, timeout=30):
     return db
 
 
-def submit_run(db, value):
-    """Durably record a new run of the workflow. The service starts it on its next poll."""
+def submit_run(db, value, revision=None, source_sha256=None, lock_sha256=None):
+    """Durably record a new run of the workflow. The service starts it on its next poll.
+
+    The optional revision fields bind the run to the installed source and dependency lock."""
     encoded = snapshot(value)
     if len(encoded.encode()) > MAX_INPUT_BYTES:
         raise ValueError("workflow input is larger than 1 MiB")
     with db:
         cursor = db.execute(
-            "INSERT INTO runs(root, state, input, created_at) "
-            "SELECT COALESCE(MIN(root), 0) - 1, 'ready', ?, ? FROM runs WHERE root < 0",
-            (encoded, time.time()),
+            "INSERT INTO runs(root, state, input, created_at, revision, source_sha256, lock_sha256) "
+            "SELECT COALESCE(MIN(root), 0) - 1, 'ready', ?, ?, ?, ?, ? FROM runs WHERE root < 0",
+            (encoded, time.time(), revision, source_sha256, lock_sha256),
         )
         root = cursor.lastrowid
     return root

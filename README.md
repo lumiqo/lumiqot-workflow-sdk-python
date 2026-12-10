@@ -29,7 +29,9 @@ You can pin a Git revision in that URL. The installer resolves and locks
 dependencies during installation. The CLI and SDK must both support v2.
 
 ```sh
-lumiqot workflow install < examples/workflow.py > installed.json
+lumiqot workflow submit --input '{"category": "project management tools"}' < examples/workflow.py
+# {"workflow":"competitive-research","revision":1,"commit_sha":"...","run_id":"run-1","state":"submitted"}
+lumiqot workflow install < examples/workflow.py > installed.json   # register or update without running
 echo '{"category": "project management tools"}' | lumiqot workflow run competitive-research
 # {"run_id":"run-1","state":"submitted","workflow":"competitive-research"}
 lumiqot workflow list --json
@@ -37,7 +39,10 @@ lumiqot workflow status competitive-research --run run-1 --json
 lumiqot workflow logs competitive-research --run run-1
 ```
 
-`run` records the run durably and returns its ID without waiting. A run
+`submit` saves the script, resolves and locks its dependencies, registers or
+updates the workflow and queues a run, all in one step. Its input defaults to
+JSON `null`; `--input JSON` supplies one explicitly. Nothing runs if the
+installation or update fails. `run` records the run durably and returns its ID without waiting. A run
 needs no `agent()` call: the function may process the input in plain Python
 and return a JSON-serializable value, which `status` reports as the result.
 For AI preprocessing, call `agent()` explicitly with the input. Each run has
@@ -138,7 +143,13 @@ reconcile with the Worker before proceeding.
 
 Use `lumiqot workflow logs NAME [--run ID]` (or
 `journalctl -u lumiqot-workflow-script-NAME.service`) for the service
-log; entries carry `run=ID`. Use a new installation name for changed source. Uninstall retains
+log; entries carry `run=ID`. Installing or submitting a changed script under an
+existing name updates it in place: the repository, history, artifacts and run records
+are kept, and a changed source or dependency lock becomes a new revision (a new Git
+commit; identical content creates none). Every run records the revision, source
+digest and lock digest it started with. For now an update that changes the revision
+is rejected while any run is `submitted`, `running` or `blocked`; resubmitting the
+same revision is always allowed. Uninstall retains
 repositories, Issues, artifacts, and state. Existing v1 installations
 retain their original state and may be uninstalled independently.
 
@@ -148,7 +159,8 @@ Databases from earlier releases gain the run columns in place. Root Issues
 created before the upgraded SDK first opened the database still start runs,
 which finish and appear as `issue-N`; later root Issues are ignored, and
 fresh databases admit none. A script already installed keeps its locked SDK
-until reinstalled under a new name. Existing child Issues, results and
+until a changed script is installed or submitted under the same name (legacy runs
+from before revisions have no revision recorded). Existing child Issues, results and
 state are unchanged.
 
 ## Tests

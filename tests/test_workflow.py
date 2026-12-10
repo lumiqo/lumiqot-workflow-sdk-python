@@ -810,6 +810,23 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(control, "DATABASE", "db"), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(control.main(["status", "--run", "run-9"]), 2)
 
+    def test_submit_binds_run_to_revision(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        environment = {"LUMIQOT_WORKFLOW_STATE_DIR": str(root), "LUMIQOT_WORKFLOW_REVISION": "3",
+                       "LUMIQOT_WORKFLOW_SOURCE_SHA256": "a" * 64, "LUMIQOT_WORKFLOW_LOCK_SHA256": "b" * 64}
+        out = io.StringIO()
+        with patch.dict(os.environ, environment), patch.object(control, "DATABASE", "db"), \
+                patch("sys.stdin", io.TextIOWrapper(io.BytesIO(b"null"))), contextlib.redirect_stdout(out):
+            self.assertEqual(control.main(["submit"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"run_id": "run-1", "state": "submitted", "revision": 3})
+        out = io.StringIO()
+        with patch.dict(os.environ, {"LUMIQOT_WORKFLOW_STATE_DIR": str(root)}), \
+                patch.object(control, "DATABASE", "db"), contextlib.redirect_stdout(out):
+            self.assertEqual(control.main(["runs"]), 0)
+        run = json.loads(out.getvalue())["runs"][0]
+        self.assertEqual((run["revision"], run["source_sha256"], run["lock_sha256"], run["state"]),
+                         (3, "a" * 64, "b" * 64, "submitted"))
+
     async def test_legacy_root_admission_only_before_cutover(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runtime = Runtime("cutover-test", root / "db", config(), 20)

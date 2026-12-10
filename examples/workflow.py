@@ -13,7 +13,7 @@ from lumiqot_workflow import agent, parallel, workflow
 
 @workflow
 async def main(brief):
-    # brief is the JSON value passed to `lumiqot workflow run competitive-research < brief.json`.
+    # brief is the JSON value passed to `lumiqot workflow run competitive-research < brief.json` or `workflow submit --input ...`.
     targets = await agent(
         "Enumerate competing products from the research brief. Write one object with "
         "a name field per product. Return zero records if no products qualify.",

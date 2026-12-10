@@ -29,9 +29,22 @@ def _loads(text):
     return None if text is None else json.loads(text)
 
 
+def _revision():
+    """The installed revision, supplied by the installer so runs are bound to it."""
+    text = os.environ.get("LUMIQOT_WORKFLOW_REVISION")
+    if not text:
+        return None, None, None
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError("LUMIQOT_WORKFLOW_REVISION must be a positive integer")
+    return (int(text), os.environ.get("LUMIQOT_WORKFLOW_SOURCE_SHA256") or None,
+            os.environ.get("LUMIQOT_WORKFLOW_LOCK_SHA256") or None)
+
+
 def _summary(row):
     return {
         "run_id": run_id(row["root"]), "state": STATES.get(row["state"], row["state"]),
+        "revision": row["revision"], "source_sha256": row["source_sha256"],
+        "lock_sha256": row["lock_sha256"],
         "legacy": row["root"] > 0, "created_at": row["created_at"],
         "started_at": row["started_at"], "finished_at": row["finished_at"],
     }
@@ -81,10 +94,11 @@ def main(args):
             snapshot(value)
             db = _database()
             try:
-                root = submit_run(db, value)
+                revision, source, lock = _revision()
+                root = submit_run(db, value, revision, source, lock)
             finally:
                 db.close()
-            print(json.dumps({"run_id": run_id(root), "state": "submitted"}))
+            print(json.dumps({"run_id": run_id(root), "state": "submitted", "revision": revision}))
         elif command == "runs" and not rest:
             db = _database()
             try:
