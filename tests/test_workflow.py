@@ -29,7 +29,7 @@ from lumiqot_workflow.services import Gitea, validate_definition
 from lumiqot_workflow.transport import bind
 from lumiqot_workflow import control
 from lumiqot_workflow.workflow import (
-    DIRECTIVE, Runtime, _Run, connect, result_from_json, run_id, submit_run,
+    CURRENT_RUN, DIRECTIVE, Runtime, _Run, connect, result_from_json, run_id, submit_run,
 )
 
 DEFINITION = """version: 1
@@ -651,6 +651,67 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ReplayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_turn_waits_and_completion_replay(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("turn-test", root / "db", config(), 20)
+        outcomes = ("implemented_pending", "pending", "failed", "invalid", "answered")
+        with closing(runtime._open()) as db:
+            run = _Run(runtime, db, 1)
+            for status in outcomes:
+                run.plan([agent(status)], mode="turn")
+            run.plan([agent("complete")], mode="agent")
+            self.finish_children(db, dict.fromkeys(range(6), "waiting"))
+
+            async def receive(event):
+                runtime._receive(db, event["type"], json.dumps(event))
+                row = db.execute("SELECT * FROM events WHERE id=? AND outcome IS NULL",
+                                 (event["event_id"],)).fetchone()
+                if row:
+                    await runtime._event(db, row)
+
+            for index, status in enumerate(outcomes):
+                event = dict(envelope(100 + index, status, "turn_finished"), result=status,
+                             issue_state="closed" if status in ("answered", "invalid") else "open",
+                             publication="pushed" if index == 0 else "none",
+                             awaiting_input=status.endswith("pending"))
+                if index == 0:
+                    await receive(dict(event, event_id="malformed", awaiting_input=1))
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+                    await receive(dict(event, issue_number=105, event_id="ignored"))
+                    await receive(envelope(100, "prior", "failed"))
+                    self.assertEqual([r[0] for r in db.execute("SELECT state FROM issues")], ["waiting"] * 6)
+                if index == 4:
+                    event.pop("artifact_commit")
+                if index == 0:
+                    with patch.object(Gitea, "verify", return_value=parse_records(b'42', artifact(100), set())) as verify:
+                        await receive(event)
+                        await receive(event)
+                        await receive(envelope(100, "late", "started"))
+                        await receive(dict(event, event_id="next", turn=2, result="implemented"))
+                        verify.assert_called_once()
+                else:
+                    await receive(event)
+            with patch.object(Gitea, "verify", return_value=parse_records(b'43', artifact(105), set())):
+                await receive(envelope(105, "completed"))
+
+        with closing(runtime._open()) as db:
+            token = CURRENT_RUN.set(_Run(runtime, db, 1))
+            try:
+                async with asyncio.timeout(1):
+                    for index, status in enumerate(outcomes):
+                        outcome = await agent(status).wait_turn()
+                        self.assertEqual(outcome.status, status)
+                        self.assertEqual(outcome.awaiting_input, status.endswith("pending"))
+                        self.assertEqual(bool(outcome.artifact_error), status == "answered")
+                        if index == 0:
+                            self.assertEqual(outcome.results[0].value, 42)
+                            self.assertEqual(outcome.results.job_id, "job")
+                        else:
+                            self.assertIsNone(outcome.results)
+                    self.assertEqual((await agent("complete").wait_completed())[0].value, 43)
+            finally:
+                CURRENT_RUN.reset(token)
+
     async def test_replay_checks_batch_shape_before_dispatch(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runtime = Runtime("replay-test", root / "db", config(), 20)

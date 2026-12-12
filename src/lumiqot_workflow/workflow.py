@@ -29,7 +29,7 @@ MAX_PENDING_POSTS = 8
 DEFAULT_PROFILE = "codex"
 PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 DIRECTIVE = f"/ai artifact-type {ARTIFACT_KIND}"
-EVENT_RANK = {"started": 0, "failed": 1, "completed": 2}
+EVENT_RANK = {"started": 0, "failed": 1, "completed": 2, "turn_finished": 2}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
@@ -69,7 +69,7 @@ CREATE INDEX IF NOT EXISTS outbox_work ON outbox(number, retry_at);
 
 # Columns added after the first v2 release; existing databases gain them in place.
 MIGRATIONS = {
-    "outbox": {"profile": "TEXT NOT NULL DEFAULT 'codex'"},
+    "outbox": {"profile": "TEXT NOT NULL DEFAULT 'codex'", "wait_turn": "INTEGER NOT NULL DEFAULT 0"},
     "runs": {"input": "TEXT", "created_at": "REAL", "started_at": "REAL",
              "finished_at": "REAL", "result": "TEXT", "error": "TEXT",
              "revision": "INTEGER", "source_sha256": "TEXT", "lock_sha256": "TEXT"},
@@ -77,6 +77,22 @@ MIGRATIONS = {
 MAX_INPUT_BYTES = 1024 * 1024
 
 CURRENT_RUN = ContextVar("lumiqot_workflow_run", default=None)
+
+
+@dataclass(frozen=True)
+class TurnResult:
+    """Outcome of a child Issue turn. Only verified output is exposed in results."""
+
+    number: int
+    job_id: str
+    turn: int
+    attempt: int
+    status: str
+    issue_state: str
+    publication: str
+    awaiting_input: bool
+    results: Results | None
+    artifact_error: str | None
 
 
 class IssueFailed(RuntimeError):
@@ -159,6 +175,8 @@ def submit_run(db, value, revision=None, source_sha256=None, lock_sha256=None):
 
 
 def _encode(value):
+    if isinstance(value, TurnResult):
+        return vars(value)
     if isinstance(value, Results):
         return {"artifact": asdict(value.artifact), "job_id": value.job_id,
                 "records": [_encode(row) for row in value]}
@@ -194,6 +212,16 @@ class _AgentCall:
     inputs: str
     profile: str = DEFAULT_PROFILE
     branch: str | None = None
+
+    async def wait_turn(self) -> TurnResult:
+        """Submit this request and return the first turn outcome, including pending or failure."""
+        run = _current_run()
+        marker, = run.plan([self], mode="turn")
+        return await run.wait(marker)
+
+    async def wait_completed(self) -> Results:
+        """Same completion and recovery semantics as awaiting the request directly."""
+        return await _single(self)
 
     def plan_entry(self):
         # Default profile and branch are omitted so plans saved before they existed still match.
@@ -328,8 +356,8 @@ class _Run:
                     f"{call.inputs}\n\n{OUTPUT_INSTRUCTIONS}\n\n{marker}\n"
                 )
                 self.db.execute(
-                    "INSERT INTO outbox(marker, root, title, body, profile) VALUES (?, ?, ?, ?, ?)",
-                    (marker, self.root, title, body, call.profile),
+                    "INSERT INTO outbox(marker, root, title, body, profile, wait_turn) VALUES (?, ?, ?, ?, ?, ?)",
+                    (marker, self.root, title, body, call.profile, mode == "turn"),
                 )
         self.position += 1
         return markers
@@ -375,6 +403,14 @@ class _Run:
             issue = self.db.execute("""
                 SELECT i.* FROM outbox o JOIN issues i ON i.number=o.number WHERE o.marker=?
             """, (marker,)).fetchone()
+            if issue and issue["state"] == "turn_finished":
+                row = self.db.execute("SELECT payload FROM events WHERE id=?", (issue["event_id"],)).fetchone()
+                event = json.loads(row["payload"])
+                return TurnResult(
+                    issue["number"], event["job_id"], event["turn"], event["attempt"],
+                    event["result"], event["issue_state"], event["publication"], event["awaiting_input"],
+                    result_from_json(issue["result"]) if issue["result"] else None, issue["error"],
+                )
             if issue and issue["state"] == "verified":
                 result = result_from_json(issue["result"])
                 if result.job_id is None:  # saved before job_id was stored; the event still has it
@@ -506,11 +542,16 @@ class Runtime:
                 # Dispatch may have finished while the tracker lookup was in flight.
                 self._admit(db, event, actual)
                 issue = db.execute("SELECT * FROM issues WHERE number=?", (number,)).fetchone()
-        if issue and issue["state"] != "verified":
+        # A turn request consumes only the turn outcome. Its companion completed/failed
+        # message may arrive first. Freeze the first outcome for deterministic replay.
+        if issue and issue["state"] not in ("verified", "turn_finished"):
+            request = db.execute("SELECT wait_turn FROM outbox WHERE number=?", (number,)).fetchone()
+            turn = bool(request and request["wait_turn"])
             state = event["status"]
+            matches = state == "started" or (state == "turn_finished") == turn
             incoming = (event["turn"], event["attempt"], EVENT_RANK[state], event["recorded_at"])
             current = (issue["turn"], issue["attempt"], issue["event_rank"], issue["recorded_at"])
-            if incoming >= current:
+            if matches and incoming >= current:
                 await self._apply_event(db, event, issue)
                 return
         with db:
@@ -526,7 +567,10 @@ class Runtime:
     async def _apply_event(self, db, event, issue):
         state = event["status"]
         result = error = None
-        if state == "completed":
+        verify_turn = state == "turn_finished" and event["result"] in (
+            "implemented", "answered", "implemented_pending",
+        )
+        if state == "completed" or verify_turn:
             try:
                 verified = await external(self.gitea.verify, issue["number"], event["artifact_commit"])
                 result = snapshot({
@@ -535,13 +579,13 @@ class Runtime:
                     "records": [{"value": record.value, "line": record.line, "files": record.files}
                                 for record in verified],
                 })
-                state = "verified"
+                state = "turn_finished" if verify_turn else "verified"
             except Retryable:
                 with db:
                     self._store_event(db, event, "verifying")
                 raise
             except Rejected as exc:
-                state, error = "rejected", str(exc)
+                state, error = ("turn_finished" if verify_turn else "rejected"), str(exc)
         elif state == "failed":
             error = "Worker stopped; waiting for Issue recovery"
         with db:

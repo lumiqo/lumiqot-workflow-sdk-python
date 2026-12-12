@@ -154,7 +154,7 @@ def decode_event(subject, payload, provider, repository):
             return None
         if (type(event.get("version")) is not int or event["version"] != 1
                 or event.get("type") != subject
-                or subject not in {PREFIX + state for state in ("started", "completed", "failed")}
+                or subject not in {PREFIX + state for state in ("started", "completed", "failed", "turn_finished")}
                 or event.get("status") != subject.removeprefix(PREFIX)
                 or event.get("provider") != provider or event.get("repository") != repository):
             return None
@@ -169,6 +169,15 @@ def decode_event(subject, payload, provider, repository):
         kind = event.get("artifact_type")
         if kind is not None and (not isinstance(kind, str) or not ARTIFACT_TYPE.fullmatch(kind)):
             return None
+        turn_fields = ()
+        if event["status"] == "turn_finished":
+            if (not isinstance(event.get("result"), str)
+                    or not re.fullmatch(r"[a-z_]{1,64}", event["result"])
+                    or event.get("issue_state") not in ("open", "closed")
+                    or event.get("publication") not in ("none", "local", "pushed")
+                    or type(event.get("awaiting_input")) is not bool):
+                return None
+            turn_fields = ("result", "issue_state", "publication", "awaiting_input")
         # Keep only known protocol fields in the inbox.
         commit = event.get("artifact_commit")
         event["artifact_commit"] = {
@@ -179,7 +188,7 @@ def decode_event(subject, payload, provider, repository):
         }
         return {key: event.get(key) for key in (
             "event_id", "job_id", "issue_number", "turn", "attempt", "status",
-            "recorded_at", "artifact_type", "artifact_commit",
+            "recorded_at", "artifact_type", "artifact_commit", *turn_fields,
         )}
     except (ValueError, OverflowError, RecursionError):
         return None

@@ -62,6 +62,32 @@ definition, prepares the companion repository, and supplies NATS and Gitea
 configuration. Script code owns the workflow logic and calls the decorated
 function once under `if __name__ == "__main__"` to start the service.
 
+## Waiting for one Worker turn
+
+Use `wait_turn()` when the workflow needs to act on a partial result or a request for input.
+Install a Worker that publishes `lumiqo.events.issue.turn_finished` before using this API.
+Older Workers cannot wake these waits. Reinstall the workflow with the updated SDK dependency.
+
+```python
+turn = await agent("Prepare a draft for review").wait_turn()
+if turn.awaiting_input:
+    return {"review_issue": turn.number, "status": turn.status, "draft": turn.results}
+if turn.status in ("implemented", "answered") and turn.results is not None:
+    return turn.results
+return {"issue": turn.number, "status": turn.status, "error": turn.artifact_error}
+```
+
+The first accepted outcome is saved for replay. `TurnResult.status` is the Worker's
+`result` field. It can be `pending`, `implemented_pending`, `answered`, `implemented`,
+`invalid` or `failed`. Failure is returned as a value. The object also exposes
+`number`, `job_id`, `turn`, `attempt`, `issue_state`, `publication` and `awaiting_input`.
+Only verified artifacts appear in `results`. A rejected artifact leaves `results` empty
+(`None`) and sets `artifact_error`. Temporary verification errors are retried.
+
+Choose one wait per request. Each await creates a separate call in the dispatch plan.
+`await agent(...).wait_completed()` is equivalent to `await agent(...)`.
+These calls and `parallel()` retain the existing Issue completion and recovery behavior.
+
 ## Results and input references
 
 - `agent(task, inputs=...)` prepares a request. Await it directly to dispatch
