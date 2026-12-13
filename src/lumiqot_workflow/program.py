@@ -1,4 +1,4 @@
-"""Worker Program CLI (invoke, promote, program-status) as durable workflow calls."""
+"""Worker Evaluator CLI (evaluate, promote, eval-status) as durable workflow calls."""
 
 import asyncio
 import hashlib
@@ -33,8 +33,8 @@ POLL_INTERVAL = 1.0
 RETRY_INTERVAL = 2.0
 
 
-class ProgramError(RuntimeError):
-    """The Worker CLI failed without a program result that the SDK can classify as retryable."""
+class EvaluatorError(RuntimeError):
+    """The Worker CLI failed without an Evaluator result that the SDK can classify as retryable."""
 
     def __init__(self, message, *, exit_code=None, diagnostic=""):
         super().__init__(message)
@@ -43,8 +43,8 @@ class ProgramError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ProgramResult:
-    """Result of an invoke or promote operation.
+class EvaluationResult:
+    """Result of an evaluate or promote operation.
 
     Fields a status does not carry (for example exit_code of a promotion or before a
     program ran) are None, or empty for members. raw keeps the complete Worker JSON.
@@ -69,7 +69,7 @@ class ProgramResult:
     def from_json(cls, data):
         """Build from a Worker result object (or a value saved by to_json)."""
         if not isinstance(data, Mapping) or not isinstance(data.get("id"), str) or not isinstance(data.get("status"), str):
-            raise ValueError("not a Worker program result")
+            raise ValueError("not a Worker Evaluator result")
         members = data.get("members")
         members = tuple(row for row in members if isinstance(row, Mapping)) if isinstance(members, list) else ()
         code = data.get("exit_code")
@@ -113,6 +113,11 @@ class ProgramResult:
         return entry
 
 
+# Former names, kept as aliases.
+ProgramError = EvaluatorError
+ProgramResult = EvaluationResult
+
+
 def request_id(prefix, identity):
     """Deterministic 1-64 character Worker request ID, unique per workflow call position."""
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -137,9 +142,9 @@ def branch_name(value, name="branch"):
 
 def invoke_request(*, job_id, repository, branch, revisions, cwd_repository, cwd, command, stdin,
                    timeout_seconds):
-    """Validate invoke() arguments and return the Worker JSON without request_id."""
+    """Validate evaluate() arguments and return the Worker JSON without request_id."""
     if (job_id is None) == (repository is None):
-        raise ValueError("invoke expects exactly one of job_id or repository")
+        raise ValueError("evaluate expects exactly one of job_id or repository")
     request = {}
     if job_id is not None:
         _text(job_id, "job_id")
@@ -178,13 +183,13 @@ def invoke_request(*, job_id, repository, branch, revisions, cwd_repository, cwd
 
 def promote_request(*, candidate_id, target_branch):
     if not isinstance(candidate_id, str) or not REQUEST_ID.fullmatch(candidate_id):
-        raise ValueError("candidate_id must be a Worker program ID (the id of a passed ProgramResult)")
+        raise ValueError("candidate_id must be a Worker Evaluator ID (the id of a passed EvaluationResult)")
     return {"candidate_id": candidate_id, "target_branch": branch_name(target_branch, "target_branch")}
 
 
 def _size(request):
     if len(json.dumps(request).encode()) > MAX_REQUEST_BYTES - 256:
-        raise ValueError("program request is larger than 1 MiB")
+        raise ValueError("Evaluator request is larger than 1 MiB")
 
 
 @dataclass(frozen=True)
@@ -198,7 +203,10 @@ class Outcome:
 
 
 class WorkerCli:
-    """Asynchronous wrapper around `lumiqo-worker invoke|promote|program-status`."""
+    """Asynchronous wrapper around `lumiqo-worker evaluate|promote|eval-status`."""
+
+    # The SDK records evaluate calls with the kind "invoke" for replay compatibility.
+    SUBCOMMANDS = {"invoke": "evaluate", "promote": "promote"}
 
     def __init__(self, worker, config):
         self.worker = str(worker)
@@ -227,26 +235,26 @@ class WorkerCli:
                        err.decode("utf-8", "replace").strip(), text.strip())
 
     def submit(self, kind, request):
-        return self._run([kind], json.dumps(request).encode())
+        return self._run([self.SUBCOMMANDS[kind]], json.dumps(request).encode())
 
     def status(self, request):
-        return self._run(["program-status", "-request-id", request])
+        return self._run(["eval-status", "-request-id", request])
 
 
 def _result_for(outcome, rid):
     data = outcome.data
     if (data and data.get("id") == rid and type(data.get("version")) is int
             and isinstance(data.get("status"), str) and isinstance(data.get("kind"), str)):
-        return ProgramResult.from_json(data)
+        return EvaluationResult.from_json(data)
     return None
 
 
 async def execute(cli, kind, request, rid, *, sleep=None):
     """Submit and follow one Worker operation until it has a terminal result.
 
-    Returns a ProgramResult. Acceptance conflicts and RPC disconnects are recovered with
-    program-status or by resending the same request_id (never a new one). Raises
-    ProgramError for diagnostics that are neither a result nor a known retryable condition."""
+    Returns an EvaluationResult. Acceptance conflicts and RPC disconnects are recovered with
+    eval-status or by resending the same request_id (never a new one). Raises
+    EvaluatorError for diagnostics that are neither a result nor a known retryable condition."""
     sleep = sleep or asyncio.sleep
     body = {"request_id": rid, **request}
     status_poll = False
@@ -263,9 +271,9 @@ async def execute(cli, kind, request, rid, *, sleep=None):
                 continue
             if result.status in TERMINAL:
                 return result
-            raise ProgramError(f"unknown Worker program status {result.status!r}", exit_code=outcome.code)
+            raise EvaluatorError(f"unknown Worker Evaluator status {result.status!r}", exit_code=outcome.code)
         if outcome.code == 2:
-            raise ProgramError("Worker rejected the request input", exit_code=2,
+            raise EvaluatorError("Worker rejected the request input", exit_code=2,
                                diagnostic=outcome.stderr or outcome.stdout)
         diagnostic = outcome.stderr or outcome.stdout
         if not status_poll:
@@ -281,5 +289,5 @@ async def execute(cli, kind, request, rid, *, sleep=None):
         if RETRYABLE_DIAGNOSTIC.search(diagnostic or ""):
             await sleep(RETRY_INTERVAL)
             continue
-        raise ProgramError(f"Worker CLI failed with exit code {outcome.code}: {diagnostic[:500]}",
+        raise EvaluatorError(f"Worker CLI failed with exit code {outcome.code}: {diagnostic[:500]}",
                            exit_code=outcome.code, diagnostic=diagnostic)

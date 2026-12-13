@@ -9,7 +9,9 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from lumiqot_workflow import ProgramResult, ReplayMismatch, agent, invoke, promote
+from lumiqot_workflow import (
+    EvaluationResult, EvaluatorError, ProgramResult, ReplayMismatch, agent, evaluate, invoke, promote,
+)
 from lumiqot_workflow import program as program_module
 from lumiqot_workflow.model import Artifact, Record, Results
 from lumiqot_workflow.program import ProgramError, WorkerCli, request_id
@@ -31,17 +33,17 @@ def save(d):
     json.dump(d, open(state, "w"))
 d = load()
 cmd = sys.argv[1]
-d["calls"].append([cmd, sys.argv[2:], sys.stdin.read() if cmd in ("invoke", "promote") else None])
+d["calls"].append([cmd, sys.argv[2:], sys.stdin.read() if cmd in ("evaluate", "promote") else None])
 script = d["script"]
-step = script.pop(0) if script and cmd != "program-status" else "ok"
+step = script.pop(0) if script and cmd != "eval-status" else "ok"
 rid = None
-if cmd == "program-status":
+if cmd == "eval-status":
     rid = sys.argv[sys.argv.index("-request-id") + 1]
 else:
     body = json.loads(d["calls"][-1][2])
     rid = body["request_id"]
 def result(status, **extra):
-    return {"version": 1, "id": rid, "kind": cmd if cmd != "program-status" else "invoke",
+    return {"version": 1, "id": rid, "kind": "promote" if cmd == "promote" else "invoke",
             "status": status, "members": [{"name": "p", "sha": "a" * 40}], **extra}
 save(d)
 if step == "busy":
@@ -51,7 +53,7 @@ if step == "fatal":
 if step == "disconnect":  # accepted, but the CLI lost the connection
     d = load(); d["results"][rid] = result("passed", exit_code=0, stdout="s\n", directory="/x"); save(d)
     print("rpc: EOF", file=sys.stderr); sys.exit(3)
-if cmd == "program-status":
+if cmd == "eval-status":
     r = d["results"].get(rid)
     if r is None:
         print("unknown request", file=sys.stderr); sys.exit(3)
@@ -97,18 +99,23 @@ class ProgramTests(unittest.IsolatedAsyncioTestCase):
         finally:
             CURRENT_RUN.reset(token)
 
+    def test_former_names_are_aliases(self):
+        self.assertIs(invoke, evaluate)
+        self.assertIs(ProgramResult, EvaluationResult)
+        self.assertIs(ProgramError, EvaluatorError)
+
     async def test_invoke_json_request_id_and_result_reuse(self):
         self.script()
         async def flow():
-            return await invoke(repository="demo/repo", branch="research/t-1", cwd_repository="demo/repo",
-                                command=["bash", "b.sh"], stdin="x")
+            return await evaluate(repository="demo/repo", branch="research/t-1", cwd_repository="demo/repo",
+                                  command=["bash", "b.sh"], stdin="x")
         with closing(self.runtime._open()) as db:
             first = await self.run_in(db, flow)
         self.assertEqual((first.status, first.passed, first.exit_code, first.stdout), ("passed", True, 0, "score: 0.9\n"))
         self.assertEqual(first.directory, "/state/" + first.id)
         self.assertEqual(first.raw["kind"], "invoke")
         (name, args, stdin), = self.calls()
-        self.assertEqual((name, args), ("invoke", ["-config", str(self.root / "worker.json")]))
+        self.assertEqual((name, args), ("evaluate", ["-config", str(self.root / "worker.json")]))
         body = json.loads(stdin)
         self.assertEqual(body, {
             "request_id": first.id, "repository": "demo/repo", "branch": "research/t-1",
@@ -190,7 +197,7 @@ class ProgramTests(unittest.IsolatedAsyncioTestCase):
         with closing(self.runtime._open()) as db:
             result = await self.run_in(db, lambda: invoke(job_id="j", command=["a"]))
         self.assertEqual(result.status, "passed")
-        submits = [json.loads(c[2])["request_id"] for c in self.calls() if c[0] == "invoke"]
+        submits = [json.loads(c[2])["request_id"] for c in self.calls() if c[0] == "evaluate"]
         self.assertEqual(submits, [result.id] * 3)
 
     async def test_disconnect_recovers_by_program_status(self):
@@ -198,7 +205,7 @@ class ProgramTests(unittest.IsolatedAsyncioTestCase):
         with closing(self.runtime._open()) as db:
             result = await self.run_in(db, lambda: invoke(job_id="j", command=["a"]))
         self.assertEqual((result.status, result.stdout), ("passed", "s\n"))
-        self.assertEqual([c[0] for c in self.calls()], ["invoke", "program-status"])
+        self.assertEqual([c[0] for c in self.calls()], ["evaluate", "eval-status"])
 
     async def test_unrecognized_cli_failure_raises_and_is_not_saved(self):
         self.script("fatal")

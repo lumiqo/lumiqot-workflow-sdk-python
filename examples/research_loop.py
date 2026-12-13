@@ -9,7 +9,7 @@
 # repositories = ["lumiqo/jsonlf"]
 # ///
 
-from lumiqot_workflow import agent, invoke, promote, workflow
+from lumiqot_workflow import agent, evaluate, promote, workflow
 
 
 @workflow
@@ -21,7 +21,7 @@ async def main(theme):
             inputs=history,
             branch=f"research/trial-{i:03d}",
         )
-        result = await invoke(
+        result = await evaluate(
             job_id=candidate.job_id,
             cwd_repository="lumiqo/jsonlf",
             command=["bash", "benchmark.sh"],
