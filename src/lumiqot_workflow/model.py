@@ -17,7 +17,10 @@ OUTPUT_INSTRUCTIONS = (
     "Write `$LUMIQO_ARTIFACT_DIR/results.jsonl` as UTF-8 with one JSON value per line. "
     "Create a zero-byte file for zero results. Do not include blank lines. "
     "Put attachments under `$LUMIQO_ARTIFACT_DIR/files/` and list their relative paths "
-    "in the relevant JSON object's `files` array (for example, `files/report.md`)."
+    "in the relevant JSON object's `files` array (for example, `files/report.md`). "
+    "Before finishing, run `workflow-results-check` if the command is available and fix "
+    "every problem it reports; it applies the same checks the workflow uses to accept "
+    "the output."
 )
 SHA = re.compile(r"[0-9a-f]{40}")
 ARTIFACT_TYPE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")

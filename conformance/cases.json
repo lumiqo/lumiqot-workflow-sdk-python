@@ -1,0 +1,791 @@
+{
+ "default_definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n",
+ "cases": [
+  {
+   "name": "records and attachment",
+   "files": {
+    "results.jsonl": "{\"name\":\"a\",\"files\":[\"files/report.md\"]}\n42\nnull\n",
+    "files/report.md": "Report"
+   },
+   "error": null,
+   "records": 3
+  },
+  {
+   "name": "zero-byte file is an empty result",
+   "files": {
+    "results.jsonl": ""
+   },
+   "error": null,
+   "records": 0
+  },
+  {
+   "name": "no trailing newline and CRLF",
+   "files": {
+    "results.jsonl": "{\"a\":1}\r\n[1,2]"
+   },
+   "error": null,
+   "records": 2
+  },
+  {
+   "name": "unreferenced files are allowed",
+   "files": {
+    "results.jsonl": "1",
+    "notes.txt": "x",
+    "files/extra.bin": {
+     "base64": "AP8="
+    }
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "executable files are regular",
+   "files": {
+    "results.jsonl": "1",
+    "files/run.sh": "#!/bin/sh\n"
+   },
+   "error": null,
+   "records": 1,
+   "executable": [
+    "files/run.sh"
+   ]
+  },
+  {
+   "name": "missing results.jsonl",
+   "files": {
+    "files/report.md": "x"
+   },
+   "error": "missing results.jsonl"
+  },
+  {
+   "name": "suffix is not enough",
+   "files": {
+    "extraresults.jsonl": "{}"
+   },
+   "error": "missing results.jsonl"
+  },
+  {
+   "name": "results.jsonl directory",
+   "files": {
+    "results.jsonl/x": "1"
+   },
+   "error": "missing results.jsonl"
+  },
+  {
+   "name": "lone newline",
+   "files": {
+    "results.jsonl": "\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "blank line between records",
+   "files": {
+    "results.jsonl": "null\n\n1\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 2"
+  },
+  {
+   "name": "whitespace-only line",
+   "files": {
+    "results.jsonl": "1\n \t\r\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 2"
+  },
+  {
+   "name": "byte order mark",
+   "files": {
+    "results.jsonl": "\ufeff1\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "two values on one line",
+   "files": {
+    "results.jsonl": "1 2\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "NaN",
+   "files": {
+    "results.jsonl": "1\nNaN\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 2"
+  },
+  {
+   "name": "Infinity",
+   "files": {
+    "results.jsonl": "-Infinity"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "float overflow",
+   "files": {
+    "results.jsonl": "1e999"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "largest finite float",
+   "files": {
+    "results.jsonl": "1.7976931348623158e308\n1e-400"
+   },
+   "error": null,
+   "records": 2
+  },
+  {
+   "name": "smallest overflowing float",
+   "files": {
+    "results.jsonl": "1.7976931348623159e308"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "4300-digit int",
+   "files": {
+    "results.jsonl": {
+     "prefix": "-",
+     "repeat": "9",
+     "count": 4300,
+     "suffix": ""
+    }
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "4301-digit int",
+   "files": {
+    "results.jsonl": {
+     "prefix": "",
+     "repeat": "9",
+     "count": 4301,
+     "suffix": ""
+    }
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "raw control character in string",
+   "files": {
+    "results.jsonl": "\"a\u0001\""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "lone surrogate escape in a value",
+   "files": {
+    "results.jsonl": "\"\\ud800\""
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "invalid UTF-8",
+   "files": {
+    "results.jsonl": {
+     "base64": "Iv8i"
+    }
+   },
+   "error": "results.jsonl is not UTF-8"
+  },
+  {
+   "name": "encoded surrogate is invalid UTF-8",
+   "files": {
+    "results.jsonl": {
+     "base64": "Iu2ggCI="
+    }
+   },
+   "error": "results.jsonl is not UTF-8"
+  },
+  {
+   "name": "8 MiB is accepted",
+   "files": {
+    "results.jsonl": {
+     "prefix": "0",
+     "repeat": " ",
+     "count": 8388607,
+     "suffix": ""
+    }
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "over 8 MiB",
+   "files": {
+    "results.jsonl": {
+     "prefix": "0",
+     "repeat": " ",
+     "count": 8388608,
+     "suffix": ""
+    }
+   },
+   "error": "results.jsonl exceeds 8 MiB"
+  },
+  {
+   "name": "files must be an array",
+   "files": {
+    "results.jsonl": "{\"files\":\"files/a.md\"}",
+    "files/a.md": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "files null",
+   "files": {
+    "results.jsonl": "{\"files\":null}"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "files entry must be a string",
+   "files": {
+    "results.jsonl": "{\"files\":[1]}"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "duplicate files key uses the last value",
+   "files": {
+    "results.jsonl": "{\"files\":\"x\",\"files\":[]}"
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "files on a non-object is ignored",
+   "files": {
+    "results.jsonl": "[{\"files\":\"x\"}]"
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "missing attachment",
+   "files": {
+    "results.jsonl": "1\n{\"files\":[\"files/missing.md\"]}"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 2"
+  },
+  {
+   "name": "attachment outside files/",
+   "files": {
+    "results.jsonl": "{\"files\":[\"notes.txt\"]}",
+    "notes.txt": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "attachment traversal",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/../results.jsonl\"]}"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "attachment with dot segment",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/./a.md\"]}",
+    "files/a.md": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "attachment with trailing slash",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/d/\"]}",
+    "files/d/a.md": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "attachment directory",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/d\"]}",
+    "files/d/a.md": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "absolute attachment",
+   "files": {
+    "results.jsonl": "{\"files\":[\"/etc/passwd\"]}"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "backslash attachment",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files\\\\a.md\"]}",
+    "files/a.md": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "escaped attachment name",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/\\u0061.md\",\"files/a.md\"]}",
+    "files/a.md": ""
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "lone surrogate attachment name",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/\\ud800\"]}",
+    "files/\ufffd": ""
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1"
+  },
+  {
+   "name": "referenced LFS pointer",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/big.bin\"]}",
+    "files/big.bin": "version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 3\n"
+   },
+   "error": "Git LFS pointer requires materialization"
+  },
+  {
+   "name": "unreferenced LFS pointer",
+   "files": {
+    "results.jsonl": "1",
+    "files/big.bin": "version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 3\n"
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "large file starting like a pointer",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/big.txt\"]}",
+    "files/big.txt": {
+     "prefix": "version https://git-lfs.github.com/spec/v1\noid sha256:0000000000000000000000000000000000000000000000000000000000000000\nsize 3\n",
+     "repeat": "x",
+     "count": 1024,
+     "suffix": ""
+    }
+   },
+   "error": null,
+   "records": 1
+  },
+  {
+   "name": "symlink",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "artifact tree contains a non-regular entry",
+   "symlinks": {
+    "files/link": "/etc/passwd"
+   }
+  },
+  {
+   "name": "nested repository",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "artifact tree contains a non-regular entry",
+   "nested_repositories": [
+    "files/sub"
+   ]
+  },
+  {
+   "name": "backslash in a file name",
+   "files": {
+    "results.jsonl": "1",
+    "files/a\\b": ""
+   },
+   "error": "invalid artifact path"
+  },
+  {
+   "name": "control character in a file name",
+   "files": {
+    "results.jsonl": "1",
+    "files/a\u0001": ""
+   },
+   "error": "invalid artifact path"
+  },
+  {
+   "name": "non-UTF-8 file name",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "non-UTF-8 Git path",
+   "raw_names": [
+    {
+     "name": "ZmlsZXMv/w==",
+     "content": ""
+    }
+   ]
+  },
+  {
+   "name": "ignored attachment is not published",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/a.log\"]}",
+    "files/a.log": "",
+    ".gitignore": "*.log\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1",
+   "git_only": true
+  },
+  {
+   "name": "ignored results.jsonl is not published",
+   "files": {
+    "results.jsonl": "1",
+    ".gitignore": "results.jsonl\n"
+   },
+   "error": "missing results.jsonl",
+   "git_only": true
+  },
+  {
+   "name": "definition: common definition",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: description",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "description: Results\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: YAML 1.1 hexadecimal int",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 0x1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: YAML 1.1 octal int",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 01\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: YAML 1.1 binary int",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 0b1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: YAML 1.1 underscore int",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1_\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: explicit int tag",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: !!int 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: quoted keys",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 1\n'name': workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: flow style",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "{\"version\": 1, \"name\": \"workflow-results\", \"artifacts\": {\"workflow-results\": {\"suffixes\": [\"results.jsonl\"], \"min_count\": 1, \"max_count\": 1, \"schema\": {}}}}"
+  },
+  {
+   "name": "definition: anchors",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": null,
+   "records": 1,
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: &one 1\n    max_count: *one\n    schema: {}\n"
+  },
+  {
+   "name": "definition: custom schema",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {type: object}\n"
+  },
+  {
+   "name": "definition: schema false",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: false\n"
+  },
+  {
+   "name": "definition: bool count",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: true\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: float version",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1.0\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: string version",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: '1'\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: max_count 0",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 0\n    schema: {}\n"
+  },
+  {
+   "name": "definition: sexagesimal int",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1:00\n    schema: {}\n"
+  },
+  {
+   "name": "definition: extra suffix",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl, .md]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: extra key",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\nextra: 1\n"
+  },
+  {
+   "name": "definition: missing schema",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n"
+  },
+  {
+   "name": "definition: bool description",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "description: yes\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: null description",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "description:\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: date description",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "description: 2026-12-13\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: empty",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": ""
+  },
+  {
+   "name": "definition: not a mapping",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "- 1\n"
+  },
+  {
+   "name": "definition: set schema",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "unsupported workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: !!set {}\n"
+  },
+  {
+   "name": "definition: syntax error",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "artifacts: ["
+  },
+  {
+   "name": "definition: non-string key",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "1: x\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: bool key",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "on: x\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: merge key",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "base: &b {schema: {}}\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    <<: *b\n"
+  },
+  {
+   "name": "definition: duplicate keys",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "version: 2\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: map tag on a sequence",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "artifacts: !!map [1]"
+  },
+  {
+   "name": "definition: unknown tag",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: !custom {}\n"
+  },
+  {
+   "name": "definition: python tag",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: !!python/none ''\n"
+  },
+  {
+   "name": "definition: invalid date description",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "description: 2026-02-30\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: invalid explicit int",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "version: !!int one\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: two documents",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "version: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n---\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "definition: control character",
+   "files": {
+    "results.jsonl": "1"
+   },
+   "error": "invalid workflow artifact definition",
+   "definition": "description: \"\u0001\"\nversion: 1\nname: workflow-results\nartifacts:\n  workflow-results:\n    suffixes: [results.jsonl]\n    min_count: 1\n    max_count: 1\n    schema: {}\n"
+  },
+  {
+   "name": "LFS-filtered attachment is stored as a pointer",
+   "files": {
+    "results.jsonl": "{\"files\":[\"files/big.bin\"]}",
+    "files/big.bin": "data",
+    ".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n"
+   },
+   "error": "Git LFS pointer requires materialization",
+   "git_only": true,
+   "requires_git_lfs": true
+  },
+  {
+   "name": "LFS-filtered results.jsonl is stored as a pointer",
+   "files": {
+    "results.jsonl": "1",
+    ".gitattributes": "results.jsonl filter=lfs\n"
+   },
+   "error": "invalid JSON record or attachment at results.jsonl line 1",
+   "git_only": true,
+   "requires_git_lfs": true
+  },
+  {
+   "name": "unreferenced LFS-filtered file",
+   "files": {
+    "results.jsonl": "1",
+    "files/big.bin": "data",
+    ".gitattributes": "*.bin filter=lfs\n"
+   },
+   "records": 1,
+   "error": null,
+   "git_only": true,
+   "requires_git_lfs": true
+  }
+ ]
+}

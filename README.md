@@ -149,6 +149,44 @@ companion branch and validates the output in Python. The pinned
 which declares one results file and an empty JSON schema. The SDK checks
 that the task branch still uses the pinned definition before dispatch.
 
+## Checking output before publication
+
+`workflow-results-check` is a standalone Go command that applies the same
+rules to a child task's unpublished output directory, so an AI Worker can
+check its own work before the turn ends. Build or install it with Go 1.25 or
+later and put it on `PATH`:
+
+```sh
+cd workflow-results-check && CGO_ENABLED=0 go build   # or: go install .
+```
+
+Inside a Worker turn it needs no arguments: the directory and definition come
+from `LUMIQO_ARTIFACT_DIR` and `LUMIQO_ARTIFACT_DEFINITION`.
+
+```sh
+workflow-results-check            # text report
+workflow-results-check --json     # one JSON object
+workflow-results-check DIR --definition FILE   # or --no-definition
+```
+
+Exit status 0 means the SDK would accept the output, 1 that it would reject it
+(the report shows the exact `Rejected` message the SDK would record as
+`artifact_error`, plus a local detail such as the failing file or reason), and
+2 a usage or I/O error, including an Issue whose `LUMIQO_ARTIFACT_TYPE` is not
+`workflow-results`.
+
+Inside a Git worktree the command evaluates what the Worker's `git add --all`
+would publish: untracked ignored files are left out, tracked files are kept,
+nested repositories become non-regular entries, and `.gitattributes` LFS
+filters turn files into pointers. Outside a worktree it walks the filesystem.
+It cannot check the published commit, branch or pinned definition revision,
+Git content filters other than LFS, or line-ending conversion. JSON nesting is
+limited to 900 levels, below every supported Python version's recursion limit.
+
+The cases in `conformance/cases.json` run against both `Gitea.verify` on a
+published commit and the command on the unpublished directory; any behavior
+change to one must keep both test suites passing.
+
 ## Research loops: branches, invoke and promote
 
 ```python
@@ -309,6 +347,7 @@ state are unchanged.
 
 ```sh
 uv run --no-project --with . python -m unittest discover -s tests -v
+(cd workflow-results-check && go test ./...)
 ```
 
 The restart test uses an isolated `nats-server`, Git repositories,
