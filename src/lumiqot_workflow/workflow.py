@@ -50,8 +50,11 @@ CREATE TABLE IF NOT EXISTS runs (
     input TEXT, created_at REAL, started_at REAL, finished_at REAL, result TEXT, error TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_state ON runs(state);
-CREATE TABLE IF NOT EXISTS calls (
-    root INTEGER NOT NULL, position INTEGER NOT NULL, snapshot TEXT NOT NULL,
+-- plan: canonical JSON of the execution-relevant call plan, compared strictly on replay.
+-- metadata: JSON for observation only (never compared, may be extended freely).
+CREATE TABLE IF NOT EXISTS plans (
+    root INTEGER NOT NULL, position INTEGER NOT NULL, version INTEGER NOT NULL,
+    plan TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (root, position)
 );
 CREATE TABLE IF NOT EXISTS outbox (
@@ -75,6 +78,8 @@ MIGRATIONS = {
              "revision": "INTEGER", "source_sha256": "TEXT", "lock_sha256": "TEXT"},
 }
 MAX_INPUT_BYTES = 1024 * 1024
+
+PLAN_VERSION = 1
 
 CURRENT_RUN = ContextVar("lumiqot_workflow_run", default=None)
 
@@ -110,6 +115,11 @@ class ReplayMismatch(RuntimeError):
 
 def snapshot(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def plan_json(mode, **body):
+    """Canonical, versioned execution plan: the only thing replay compares."""
+    return snapshot({"version": PLAN_VERSION, "mode": mode, **body})
 
 
 def result_from_json(encoded):
@@ -224,13 +234,8 @@ class _AgentCall:
         return await _single(self)
 
     def plan_entry(self):
-        # Default profile and branch are omitted so plans saved before they existed still match.
-        entry = {"title": self.title, "inputs": self.inputs}
-        if self.profile != DEFAULT_PROFILE:
-            entry["profile"] = self.profile
-        if self.branch is not None:
-            entry["branch"] = self.branch
-        return entry
+        return {"task": self.title, "inputs": self.inputs, "profile": self.profile,
+                "branch": self.branch}
 
     def __await__(self):
         return _single(self).__await__()
@@ -279,8 +284,7 @@ async def evaluate(*, job_id: str | None = None, repository: str | None = None, 
         cwd_repository=cwd_repository, cwd=cwd, command=command, stdin=stdin,
         timeout_seconds=timeout_seconds,
     )
-    # Recorded as "invoke" so plans saved before the Evaluator rename still replay.
-    return await _current_run().program("invoke", request)
+    return await _current_run().program("evaluate", request)
 
 
 invoke = evaluate  # former name
@@ -329,17 +333,13 @@ class _Run:
 
     def plan(self, group, *, mode):
         position = self.position
-        encoded = snapshot([mode, [call.plan_entry() for call in group]])
+        encoded = plan_json(mode, entries=[call.plan_entry() for call in group])
         markers = []
         origin = f"Workflow run {run_id(self.root)}." if self.root < 0 else f"Workflow root #{self.root}."
         with self.db:
-            existing = self.db.execute(
-                "SELECT snapshot FROM calls WHERE root=? AND position=?", (self.root, position),
-            ).fetchone()
-            if existing and existing["snapshot"] != encoded:
-                raise ReplayMismatch(f"call {position + 1} differs from its saved dispatch plan")
+            existing = self._check_call(position, encoded)
             if not existing:
-                self.db.execute("INSERT INTO calls VALUES (?, ?, ?)", (self.root, position, encoded))
+                self._save_call(position, encoded)
             for index, call in enumerate(group):
                 identity = [self.workflow.name, self.workflow.gitea.task_repo_id,
                             self.workflow.gitea.definition_sha, self.root, position, index]
@@ -367,25 +367,31 @@ class _Run:
         return markers
 
     def _check_call(self, position, encoded):
+        """Compare only the versioned plan; metadata never takes part in replay checks."""
         existing = self.db.execute(
-            "SELECT snapshot FROM calls WHERE root=? AND position=?", (self.root, position),
+            "SELECT version, plan FROM plans WHERE root=? AND position=?", (self.root, position),
         ).fetchone()
-        if existing and existing["snapshot"] != encoded:
+        if existing and (existing["version"], existing["plan"]) != (PLAN_VERSION, encoded):
             raise ReplayMismatch(f"call {position + 1} differs from its saved dispatch plan")
         return existing
+
+    def _save_call(self, position, encoded):
+        metadata = snapshot({"recorded_at": time.time()})
+        self.db.execute("INSERT INTO plans(root, position, version, plan, metadata) VALUES (?, ?, ?, ?, ?)",
+                        (self.root, position, PLAN_VERSION, encoded, metadata))
 
     async def program(self, kind, request):
         """Run one evaluate/promote call at the next call position, reusing a saved result."""
         position = self.position
         gitea = self.workflow.gitea
         rid = request_id(
-            "inv" if kind == "invoke" else "pro",
+            "inv" if kind == "evaluate" else "pro",
             [self.workflow.name, gitea.task_repo_id, gitea.definition_sha, self.root, position, kind],
         )
-        encoded = snapshot([kind, request])
+        encoded = plan_json(kind, request=request)
         with self.db:
             if not self._check_call(position, encoded):
-                self.db.execute("INSERT INTO calls VALUES (?, ?, ?)", (self.root, position, encoded))
+                self._save_call(position, encoded)
             self.db.execute("INSERT OR IGNORE INTO programs(root, position, kind, request_id) VALUES (?, ?, ?, ?)",
                             (self.root, position, kind, rid))
         self.position += 1
@@ -434,7 +440,7 @@ class _Run:
 
     def finish(self, value=None):
         if self.db.execute(
-            "SELECT 1 FROM calls WHERE root=? AND position>=? LIMIT 1", (self.root, self.position),
+            "SELECT 1 FROM plans WHERE root=? AND position>=? LIMIT 1", (self.root, self.position),
         ).fetchone():
             raise ReplayMismatch("workflow returned before reaching all saved calls")
         with self.db:

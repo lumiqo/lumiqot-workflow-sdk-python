@@ -205,8 +205,7 @@ class Outcome:
 class WorkerCli:
     """Asynchronous wrapper around `lumiqo-worker evaluate|promote|eval-status`."""
 
-    # The SDK records evaluate calls with the kind "invoke" for replay compatibility.
-    SUBCOMMANDS = {"invoke": "evaluate", "promote": "promote"}
+    SUBCOMMANDS = {"evaluate": "evaluate", "promote": "promote"}
 
     def __init__(self, worker, config):
         self.worker = str(worker)

@@ -741,8 +741,8 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         with closing(runtime._open()) as db:
             run = _Run(runtime, db, 1)
             default, custom = run.plan([agent("one"), agent("two", profile="claude")], mode="parallel")
-            saved = db.execute("SELECT snapshot FROM calls").fetchone()[0]
-            self.assertNotIn("codex", saved)  # default plans keep their pre-profile shape
+            saved = json.loads(db.execute("SELECT plan FROM plans").fetchone()[0])
+            self.assertEqual([e["profile"] for e in saved["entries"]], ["codex", "claude"])
             profiles = {r["marker"]: r["profile"] for r in db.execute("SELECT * FROM outbox")}
             self.assertEqual(profiles, {default: "codex", custom: "claude"})
         with closing(runtime._open()) as db:

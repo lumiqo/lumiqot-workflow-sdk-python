@@ -99,6 +99,19 @@ class ProgramTests(unittest.IsolatedAsyncioTestCase):
         finally:
             CURRENT_RUN.reset(token)
 
+    async def test_program_plan_parameters_are_strict(self):
+        self.script()
+        with closing(self.runtime._open()) as db:
+            await self.run_in(db, lambda: evaluate(job_id="j", command=["a"], timeout_seconds=10))
+            db.execute("UPDATE plans SET metadata='{\"x\":1}'")
+            db.commit()
+            await self.run_in(db, lambda: evaluate(job_id="j", command=["a"], timeout_seconds=10))
+            with self.assertRaises(ReplayMismatch):
+                await self.run_in(db, lambda: evaluate(job_id="j", command=["a"], timeout_seconds=11))
+            with self.assertRaises(ReplayMismatch):
+                await self.run_in(db, lambda: promote(candidate_id="c"))
+            self.assertEqual(db.execute("SELECT kind FROM programs").fetchone()[0], "evaluate")
+
     def test_former_names_are_aliases(self):
         self.assertIs(invoke, evaluate)
         self.assertIs(ProgramResult, EvaluationResult)
@@ -236,7 +249,7 @@ class ProgramTests(unittest.IsolatedAsyncioTestCase):
             for kwargs in ({"candidate_id": ""}, {"candidate_id": "a", "target_branch": "../x"}):
                 with self.assertRaises(ValueError):
                     await self.run_in(db, lambda kwargs=kwargs: promote(**kwargs))
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM plans").fetchone()[0], 0)
         self.assertFalse(self.state.exists())
 
     def test_program_result_serialization_and_missing_fields(self):
@@ -277,7 +290,9 @@ class AgentBranchTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(lines[:2], [DIRECTIVE, "/ai branch research/trial-001"])
             self.assertNotIn("/ai branch", plain_body)
             self.assertTrue(plain_body.startswith(f"{DIRECTIVE}\n\nt\n"))
-            self.assertNotIn("branch", json.loads(db.execute("SELECT snapshot FROM calls").fetchone()[0])[1][0])
+            saved = json.loads(db.execute("SELECT plan FROM plans").fetchone()[0])
+            self.assertEqual(saved["version"], 1)
+            self.assertEqual([e["branch"] for e in saved["entries"]], [None, "research/trial-001"])
         with closing(runtime._open()) as db:
             replay = _Run(runtime, db, 1)
             with self.assertRaises(ReplayMismatch):
@@ -286,8 +301,30 @@ class AgentBranchTests(unittest.IsolatedAsyncioTestCase):
                 replay.plan([agent("t"), agent("t")], mode="parallel")
             self.assertEqual(replay.plan([agent("t"), agent("t", branch="research/trial-001")],
                                          mode="parallel"), [plain, branched])
-        # A branchless plan keeps its pre-branch snapshot shape and marker.
-        self.assertEqual(agent("t").plan_entry(), {"title": "t", "inputs": "[]"})
+        self.assertEqual(agent("t").plan_entry(),
+                         {"task": "t", "inputs": "[]", "profile": "codex", "branch": None})
+
+    async def test_metadata_is_ignored_and_plan_is_strict(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("meta-test", root / "db", config(), 20)
+        group = lambda: [agent("a", inputs=[]), agent("b", profile="claude", branch="x/y")]
+        with closing(runtime._open()) as db:
+            markers = _Run(runtime, db, 1).plan(group(), mode="parallel")
+            row = db.execute("SELECT version, plan, metadata FROM plans").fetchone()
+            self.assertEqual(row["version"], 1)
+            self.assertEqual(json.loads(row["plan"])["mode"], "parallel")
+            db.execute("UPDATE plans SET metadata=?", ('{"source": {"line": 9}, "new": true}',))
+            db.commit()
+            # Changed or extended metadata does not disturb replay, Issue identity or the outbox.
+            self.assertEqual(_Run(runtime, db, 1).plan(group(), mode="parallel"), markers)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2)
+            for changed, mode in (([agent("a"), agent("b", profile="claude", branch="x/z")], "parallel"),
+                                  ([agent("a"), agent("b", profile="claude", branch="x/y")][:1], "parallel"),
+                                  ([agent("b", profile="claude", branch="x/y"), agent("a")], "parallel"),
+                                  ([agent("a", inputs=[1]), agent("b", profile="claude", branch="x/y")], "parallel"),
+                                  (group(), "agent")):
+                with self.assertRaises(ReplayMismatch):
+                    _Run(runtime, db, 1).plan(changed, mode=mode)
 
     async def test_job_id_persists_and_legacy_results_recover_it(self):
         art = artifact(5)
