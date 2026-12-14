@@ -52,7 +52,7 @@ tasks created so far with their states, and the result or error. Dynamic
 workflows have no fixed total.
 
 The SDK serves these commands itself when the installed script starts with
-`submit`, `runs` or `status` arguments, reading the SQLite state directly.
+`submit`, `runs`, `status` or `trace` arguments, reading the SQLite state directly.
 
 The custom TOML block requires only `name`. Optional `description` describes
 the registration. Optional `repositories` lists `owner/repo` GitHub or
@@ -61,6 +61,53 @@ workspace members for them. The installer generates the common artifact
 definition, prepares the companion repository, and supplies NATS and Gitea
 configuration. Script code owns the workflow logic and calls the decorated
 function once under `if __name__ == "__main__"` to start the service.
+
+## Execution trace
+
+`status` stays a summary of a run. For the structure of a run, use the script's `trace` command
+(`workflow.py trace --run run-1 [--json]`; output is always JSON). The SDK serves it like `submit`,
+`runs` and `status`, reading the SQLite state without a running service.
+
+```sh
+lumiqot workflow trace competitive-research --run run-1 --json
+```
+
+The installed `lumiqot workflow` CLI lives outside this repository. It needs a `trace NAME --run ID --json`
+subcommand that runs the installed script with `trace --run ID` (as it already does for `status`) and
+prints its stdout. Until then, run the script directly with `LUMIQOT_WORKFLOW_STATE_DIR` set.
+
+```json
+{"run": {"run_id": "run-1", "state": "running", "revision": 3, "...": "same fields as status"},
+ "calls": [
+  {"run_id": "run-1", "position": 0, "mode": "agent", "occurrence": 0, "definition_sha": "...",
+   "source": {"file": "workflow.py", "line": 15, "column": 15, "end_line": 15, "end_column": 99},
+   "member_count": 1, "members_by_state": {"verified": 1},
+   "members": [{"index": 0, "source": {"file": "workflow.py", "line": 15, "column": 15, "...": 0},
+                "title": "List competing products...", "profile": "codex", "branch": null,
+                "issue": 41, "repository": "workflow/competitive-research",
+                "state": "verified", "error": null}]},
+  {"position": 1, "mode": "parallel", "member_count": 3, "members_by_state": {"verified": 1, "planned": 2}, "...": 0},
+  {"position": 2, "mode": "evaluate", "request_id": "inv-...", "status": "passed", "candidate_id": "...", "exit_code": 0}
+ ]}
+```
+
+- A call is identified by the existing `(run_id, position)` and a group member by its `index`. There
+  are no other IDs. `mode` is `agent` (single await), `turn` (`wait_turn`), `parallel`, `evaluate` or `promote`
+  (`wait_completed` is recorded as `agent`).
+- `source` is where the Workflow code called `agent()` (per member), `parallel()`, `evaluate()`
+  or `promote()`, or awaited / called `wait_turn()` / `wait_completed()` on a request (the group's `source`).
+  Lines and columns are one-based, `end_column` is exclusive, and columns are UTF-8 byte offsets. They are captured
+  automatically from the Python frame; Workflow authors add nothing.
+- `member_count` and every member (title, profile, branch, `index`) are known when the plan is saved, so not-yet-created
+  Issues are listed with `issue: null` and state `dispatching` (created soon) or `planned`
+  (legacy rows). An empty `parallel([])` is a call with `member_count: 0`.
+  `occurrence` counts how often the same source position and mode ran earlier in this run, which separates loop
+  iterations from a group whose members come from different `agent()` sites (compare the members' `source`).
+- Member `state` is the Issue state the service tracks: `verified`, `turn_finished`, `failed`, `rejected`, `started`, ...
+- `evaluate`/`promote` calls expose the `request_id` and the Evaluator `status` (`pending` until a result is saved),
+  `candidate_id` (the `EvaluationResult.id`) and `exit_code`.
+- The data is stored in `plans.metadata` once, when a call is first planned. Replay never rewrites it, never
+  compares it, and databases saved before this release simply show `source: null`.
 
 ## Waiting for one Worker turn
 

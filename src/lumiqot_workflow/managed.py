@@ -188,7 +188,7 @@ def workflow(callback):
 
     @functools.wraps(callback)
     def launch():
-        if sys.argv[1:2] in (["submit"], ["runs"], ["status"]):  # control commands
+        if sys.argv[1:2] in (["submit"], ["runs"], ["status"], ["trace"]):  # control commands
             from .control import main
             raise SystemExit(main(sys.argv[1:]))
         handler = logging.StreamHandler()
