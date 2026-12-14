@@ -37,6 +37,7 @@ echo '{"category": "project management tools"}' | lumiqot workflow run competiti
 lumiqot workflow list --json
 lumiqot workflow status competitive-research --run run-1 --json
 lumiqot workflow logs competitive-research --run run-1
+lumiqot workflow force-stop competitive-research --run run-1 --children --reason "runaway loop"
 ```
 
 `submit` saves the script, resolves and locks its dependencies, registers or
@@ -49,10 +50,14 @@ For AI preprocessing, call `agent()` explicitly with the input. Each run has
 its own ID, input, state, child Issues and result. `status` reports the
 state (`submitted`, `running`, `blocked`, `completed`, `failed`), the child
 tasks created so far with their states, and the result or error. Dynamic
-workflows have no fixed total.
+workflows have no fixed total. A force-stopped run is `cancelling` until the
+service applies the request, then `cancelled`.
 
 The SDK serves these commands itself when the installed script starts with
-`submit`, `runs`, `status` or `trace` arguments, reading the SQLite state directly.
+`submit`, `runs`, `status`, `trace` or `cancel` arguments, reading the SQLite state directly.
+Commands that write the state (`submit`, `cancel`) then wake the running service through
+the datagram socket `wake.sock` in the state directory; if the service is not running the
+request simply waits in the database.
 
 The custom TOML block requires only `name`. Optional `description` describes
 the registration. Optional `repositories` lists `owner/repo` GitHub or
@@ -315,6 +320,45 @@ A CLI failure whose exit code is 2 (bad input), or any other diagnostic that is 
 a recognizable busy/connection condition, raises `EvaluatorError` (with `exit_code` and `diagnostic`); the
 call is not saved, so a restart or recovery resends the same ID. Retryable conditions are recognized by
 the CLI's stderr text, because the Worker exit code 3 covers both.
+
+## Force stop
+
+`workflow.py cancel (--run ID | --all) [--children] [--reason TEXT]` (the CLI's
+`lumiqot workflow force-stop`) is the emergency stop. It prints
+`{"runs": [{...run summary..., "requested": true|false}]}`.
+
+- The request is stored in the run (`cancel_requested_at`, `cancel_reason`, `cancel_children`)
+  before anything else happens, so it survives a stopped service, a restart or a lost wake-up.
+  Only the service changes the run state: it cancels the run's asyncio task, waits for an
+  in-flight Gitea command to finish, and records `state="cancelled"` with
+  `error="cancelled by force-stop[: reason]"`. A cancelled run is never replayed. A run that
+  never started is cancelled without running the function.
+- Requests saved in the outbox but never sent are dropped (`children[].state` is `cancelled`).
+  A request whose POST may already have happened stays in reconciliation, so an Issue it
+  created is still found.
+- Child Issues that are already running keep running by default. With `--children` the
+  service posts `/ai stop Workflow run run-N was force-stopped[: reason]` to every child Issue
+  that is not `verified`, `failed` or `rejected`, also to one confirmed later by
+  reconciliation. Posting is retried until Gitea accepts it, and a lost response may post
+  it twice (the Worker ignores a stop for a turn already stopped). `children[].stop` is
+  `pending` or `sent`. Asking again with `--children` adds the child stops to a run that
+  was already cancelled.
+- `evaluate`/`promote` calls: the SDK kills its CLI subprocess, but a request the Worker
+  already accepted finishes there (check it with `eval-status` if it matters).
+- Code that catches `CancelledError` and continues cannot finish the run: its result is
+  discarded and the run is still recorded as cancelled once the task ends. If the code never
+  ends, stop or restart the service; the pending request is applied on the next start.
+- Runs that are already `completed` or `failed` are returned with `requested: false` and are
+  not changed. `--reason` is one printable line of at most 200 characters.
+
+## Waking instead of polling
+
+The service keeps every state change in SQLite first, as before. Its loops (events,
+dispatches, runs, child stops and each awaited `agent()`) no longer poll every 0.25 seconds:
+every write wakes them at once, retries wake them at their `retry_at`, and control
+commands from other processes wake them through `wake.sock`. A safety-net poll every
+10 seconds covers a missed wake-up. An event that arrived before its Issue's uncertain
+creation was confirmed is retried as soon as the Issue is confirmed.
 
 ## Restart and recovery
 

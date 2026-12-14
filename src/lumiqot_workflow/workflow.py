@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import socket
 import sqlite3
 import sys
 import time
@@ -26,7 +27,13 @@ from .program import (
 from .services import has_label, issue_author, issue_lines
 
 LOG = logging.getLogger(__name__)
-POLL_INTERVAL = 0.25
+# Loops wait for wake() after every database write; this interval is only a safety net
+# for a missed wake-up (for example a control command written while the socket was absent).
+POLL_INTERVAL = 10.0
+WAKE_SOCKET = "wake.sock"
+ACTIVE_RUN_STATES = ("ready", "running", "blocked")
+FINISHED_ISSUE_STATES = ("verified", "failed", "rejected")
+MAX_CANCEL_REASON = 200
 MAX_PENDING_POSTS = 8
 DEFAULT_PROFILE = "codex"
 PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -70,14 +77,22 @@ CREATE TABLE IF NOT EXISTS programs (
     PRIMARY KEY (root, position)
 );
 CREATE INDEX IF NOT EXISTS outbox_work ON outbox(number, retry_at);
+-- `/ai stop` comments queued for child Issues of a force-stopped run.
+CREATE TABLE IF NOT EXISTS stops (
+    number INTEGER PRIMARY KEY, root INTEGER NOT NULL,
+    sent_at REAL, retry_at REAL NOT NULL DEFAULT 0, last_error TEXT
+);
 """
 
 # Columns added after the first v2 release; existing databases gain them in place.
 MIGRATIONS = {
-    "outbox": {"profile": "TEXT NOT NULL DEFAULT 'codex'", "wait_turn": "INTEGER NOT NULL DEFAULT 0"},
+    "outbox": {"profile": "TEXT NOT NULL DEFAULT 'codex'", "wait_turn": "INTEGER NOT NULL DEFAULT 0",
+               "cancelled_at": "REAL"},
     "runs": {"input": "TEXT", "created_at": "REAL", "started_at": "REAL",
              "finished_at": "REAL", "result": "TEXT", "error": "TEXT",
-             "revision": "INTEGER", "source_sha256": "TEXT", "lock_sha256": "TEXT"},
+             "revision": "INTEGER", "source_sha256": "TEXT", "lock_sha256": "TEXT",
+             "cancel_requested_at": "REAL", "cancel_reason": "TEXT",
+             "cancel_children": "INTEGER NOT NULL DEFAULT 0"},
 }
 MAX_INPUT_BYTES = 1024 * 1024
 
@@ -194,7 +209,7 @@ def connect(path, timeout=30):
 
 
 def submit_run(db, value, revision=None, source_sha256=None, lock_sha256=None):
-    """Durably record a new run of the workflow. The service starts it on its next poll.
+    """Durably record a new run of the workflow. Call notify() afterwards to start it at once.
 
     The optional revision fields bind the run to the installed source and dependency lock."""
     encoded = snapshot(value)
@@ -208,6 +223,67 @@ def submit_run(db, value, revision=None, source_sha256=None, lock_sha256=None):
         )
         root = cursor.lastrowid
     return root
+
+
+def notify(state_dir):
+    """Wake the running service after a control command wrote its database (best effort).
+
+    A missing service or socket is fine: the service polls as a safety net and reads the
+    database when it starts."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(b"\x01", str(Path(state_dir) / WAKE_SOCKET))
+    except OSError:
+        pass
+
+
+def cancel_reason(reason):
+    """Validate an optional single-line force-stop reason."""
+    if reason is None:
+        return None
+    reason = reason.strip()
+    if (not reason or len(reason) > MAX_CANCEL_REASON
+            or any(not character.isprintable() for character in reason)):
+        raise ValueError(f"--reason must be one printable line of at most {MAX_CANCEL_REASON} characters")
+    return reason
+
+
+def request_cancel(db, root, *, children=False, reason=None):
+    """Durably request a force stop of one run. The service applies it; returns True if recorded.
+
+    Only the service changes the run state, so a request never races a running callback.
+    Asking again may add `children` (also to an already cancelled run) but keeps the first time
+    and reason."""
+    row = db.execute("SELECT state, cancel_requested_at FROM runs WHERE root=?", (root,)).fetchone()
+    if row is None:
+        raise ValueError(f"unknown run {run_id(root)}")
+    if row["state"] not in ACTIVE_RUN_STATES and row["state"] != "cancelled":
+        return False
+    db.execute("""
+        UPDATE runs SET cancel_requested_at=COALESCE(cancel_requested_at, ?),
+            cancel_reason=COALESCE(cancel_reason, ?), cancel_children=MAX(cancel_children, ?)
+        WHERE root=?
+    """, (time.time(), reason, int(children), root))
+    queue_child_stops(db, root)
+    return True
+
+
+def queue_child_stops(db, root):
+    """Queue `/ai stop` for unfinished child Issues of a run force-stopped with its children."""
+    return db.execute(f"""
+        INSERT OR IGNORE INTO stops(number, root)
+        SELECT o.number, o.root FROM outbox o JOIN runs r ON r.root=o.root
+        LEFT JOIN issues i ON i.number=o.number
+        WHERE o.root=? AND r.cancel_requested_at IS NOT NULL AND r.cancel_children=1
+          AND o.number IS NOT NULL
+          AND COALESCE(i.state, 'waiting') NOT IN ({",".join("?" for _ in FINISHED_ISSUE_STATES)})
+    """, (root, *FINISHED_ISSUE_STATES)).rowcount
+
+
+def stop_comment(root, reason):
+    text = f"/ai stop Workflow run {run_id(root)} was force-stopped"
+    return f"{text}: {reason}" if reason else text
 
 
 def _encode(value):
@@ -411,6 +487,8 @@ class _Run:
                     "INSERT INTO outbox(marker, root, title, body, profile, wait_turn) VALUES (?, ?, ?, ?, ?, ?)",
                     (marker, self.root, title, body, call.profile, mode == "turn"),
                 )
+        if not existing:
+            self.workflow.wake()
         self.position += 1
         return markers
 
@@ -481,7 +559,7 @@ class _Run:
                 return result
             if issue and issue["state"] in ("failed", "rejected"):
                 raise IssueFailed(issue["number"], issue["event_id"], issue["error"])
-            await asyncio.sleep(POLL_INTERVAL)
+            await self.workflow._idle()
 
     def _event_job(self, event):
         row = self.db.execute("SELECT payload FROM events WHERE id=?", (event,)).fetchone()
@@ -498,7 +576,9 @@ class _Run:
             raise ReplayMismatch("workflow returned before reaching all saved calls")
         with self.db:
             self.db.execute(
-                "UPDATE runs SET state='done', result=?, error=NULL, finished_at=? WHERE root=?",
+                # A force stop requested meanwhile wins; the service finishes it as cancelled.
+                "UPDATE runs SET state='done', result=?, error=NULL, finished_at=? "
+                "WHERE root=? AND cancel_requested_at IS NULL",
                 (result_value(value), time.time(), self.root),
             )
 
@@ -525,6 +605,31 @@ class Runtime:
         self.root_author = root_author
         self._notify_systemd = False
         self.program_cli = None  # WorkerCli, set by the installed entry point
+        self._wakeup = asyncio.Event()
+
+    def wake(self):
+        """Wake every waiting loop and call after a database write (broadcast, never lost:
+        a waiter always checks the database after the last wake-up before it waits)."""
+        wakeup, self._wakeup = self._wakeup, asyncio.Event()
+        wakeup.set()
+
+    async def _idle(self, stop=None, due=None):
+        """Wait for wake(), stop, the next due retry time or the safety-net interval."""
+        timeout = POLL_INTERVAL if due is None else min(POLL_INTERVAL, max(0.0, due - time.time()))
+        waiters = [asyncio.ensure_future(self._wakeup.wait())]
+        if stop is not None:
+            waiters.append(asyncio.ensure_future(stop.wait()))
+        try:
+            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+
+    @staticmethod
+    def _due(db, table, condition):
+        """The earliest future retry time of the rows a loop is waiting to retry."""
+        return db.execute(f"SELECT MIN(retry_at) FROM {table} WHERE {condition} AND retry_at>?",
+                          (time.time(),)).fetchone()[0]
 
     def _log_fields(self, **fields):
         return {"workflow_id": self.name, "repo": self.gitea.worker_repository, **fields}
@@ -565,6 +670,7 @@ class Runtime:
                 "INSERT OR IGNORE INTO events(id, issue, payload) VALUES (?, ?, ?)",
                 (event["event_id"], event["issue_number"], snapshot(event)),
             )
+        self.wake()
         return fields
 
     def _admit(self, db, event, actual):
@@ -676,7 +782,11 @@ class Runtime:
             else:
                 label = await external(self.gitea.profile_label, profile)
             with db:
-                db.execute("UPDATE outbox SET actor=? WHERE marker=?", (actor, marker))
+                # A force stop marks unsent requests cancelled; never send one after that.
+                claimed = db.execute("UPDATE outbox SET actor=? WHERE marker=? AND cancelled_at IS NULL",
+                                     (actor, marker)).rowcount
+            if not claimed:
+                return
             number = await external(self.gitea.create, row["title"], row["body"], label)
         actual = await external(self.gitea.issue, number)
         if (actual.get("pull_request") is not None or issue_author(actual) != actor
@@ -687,26 +797,38 @@ class Runtime:
             db.execute("UPDATE outbox SET number=?, actor=?, last_error=NULL WHERE marker=?",
                        (number, actor, marker))
             db.execute("INSERT INTO issues(number, root) VALUES (?, ?)", (number, row["root"]))
+            # Events that arrived before this confirmation were deferred; retry them now.
+            db.execute("UPDATE events SET retry_at=0 WHERE issue=? AND outcome IS NULL", (number,))
+            # An Issue confirmed after its run was force-stopped with children is stopped too.
+            queue_child_stops(db, row["root"])
         LOG.info("issue_dispatched", extra=self._log_fields(root=row["root"], issue=number))
 
     async def _process(self, db, row, table, key, handler):
         try:
             await handler(db, row)
         except (Retryable, Rejected) as exc:
-            error = str(exc)
-            if row["last_error"] != error:
-                fields = self._log_fields(error_type=error_type(exc))
-                if table == "outbox":
-                    saved = db.execute("SELECT actor FROM outbox WHERE marker=?", (row[key],)).fetchone()
-                    fields.update(root=row["root"], task_id=row[key].removeprefix("<!-- lumiqot-workflow:").removesuffix(" -->"))
-                    message = "dispatch_unconfirmed" if saved["actor"] is not None else "dispatch_retry"
-                else:
-                    fields.update(issue=row["issue"], event_id=event_id(row[key]))
-                    message = "event_retry"
-                LOG.warning(message, extra=fields)
-            with db:
-                db.execute(f"UPDATE {table} SET retry_at=?, last_error=? WHERE {key}=?",
-                           (time.time() + 5, error, row[key]))
+            self._retry(db, row, table, key, exc)
+        finally:
+            self.wake()
+
+    def _retry(self, db, row, table, key, exc):
+        error = str(exc)
+        if row["last_error"] != error:
+            fields = self._log_fields(error_type=error_type(exc))
+            if table == "outbox":
+                saved = db.execute("SELECT actor FROM outbox WHERE marker=?", (row[key],)).fetchone()
+                fields.update(root=row["root"], task_id=row[key].removeprefix("<!-- lumiqot-workflow:").removesuffix(" -->"))
+                message = "dispatch_unconfirmed" if saved["actor"] is not None else "dispatch_retry"
+            elif table == "stops":
+                fields.update(root=row["root"], issue=row[key])
+                message = "child_stop_retry"
+            else:
+                fields.update(issue=row["issue"], event_id=event_id(row[key]))
+                message = "event_retry"
+            LOG.warning(message, extra=fields)
+        with db:
+            db.execute(f"UPDATE {table} SET retry_at=?, last_error=? WHERE {key}=?",
+                       (time.time() + 5, error, row[key]))
 
     async def _events(self, db, stop):
         while not stop.is_set():
@@ -715,7 +837,7 @@ class Runtime:
                 ORDER BY rowid LIMIT 1
             """, (time.time(),)).fetchone()
             if row is None:
-                await asyncio.sleep(POLL_INTERVAL)
+                await self._idle(stop, self._due(db, "events", "outcome IS NULL"))
             else:
                 await self._process(db, row, "events", "id", self._event)
 
@@ -729,14 +851,15 @@ class Runtime:
                     placeholders = ",".join("?" for _ in active)
                     condition = f"AND marker NOT IN ({placeholders})" if active else ""
                     rows = db.execute(f"""
-                        SELECT * FROM outbox WHERE number IS NULL AND retry_at<=? {condition}
+                        SELECT * FROM outbox WHERE number IS NULL AND cancelled_at IS NULL
+                            AND retry_at<=? {condition}
                         ORDER BY rowid LIMIT ?
                     """, (time.time(), *active, MAX_PENDING_POSTS - len(active))).fetchall()
                     for row in rows:
                         active[row["marker"]] = group.create_task(
                             self._process(db, row, "outbox", "marker", self._dispatch),
                         )
-                await asyncio.sleep(POLL_INTERVAL)
+                await self._idle(stop, self._due(db, "outbox", "number IS NULL AND cancelled_at IS NULL"))
             for task in active.values():
                 task.cancel()
 
@@ -748,22 +871,29 @@ class Runtime:
         run = _Run(self, db, root)
         token = CURRENT_RUN.set(run)
         reader_token = ARTIFACT_READER.set(self._read_attachment)
-        with db:
-            db.execute("UPDATE runs SET state='running', started_at=COALESCE(started_at, ?) WHERE root=?",
-                       (time.time(), root))
         try:
+            # Every state write below yields to a force stop requested meanwhile: the run is then
+            # left for _runs, which records it as cancelled once this task has ended.
+            with db:
+                started = db.execute(
+                    "UPDATE runs SET state='running', started_at=COALESCE(started_at, ?) "
+                    "WHERE root=? AND cancel_requested_at IS NULL", (time.time(), root)).rowcount
+            if not started:
+                return
             value = json.loads(row["input"]) if root < 0 else result_from_json(row["result"])
             run.finish(await callback(value))
         except IssueFailed as exc:
             with db:
-                db.execute("UPDATE runs SET state='blocked', blocked_issue=?, blocked_event=?, error=? WHERE root=?",
+                db.execute("UPDATE runs SET state='blocked', blocked_issue=?, blocked_event=?, error=? "
+                           "WHERE root=? AND cancel_requested_at IS NULL",
                            (exc.number, exc.event, str(exc)[:500], root))
             LOG.warning("root_waiting_for_recovery", extra=self._log_fields(root=root, issue=exc.number))
         except sqlite3.Error:
             raise
         except Exception as exc:
             with db:
-                db.execute("UPDATE runs SET state='error', error=?, finished_at=? WHERE root=?",
+                db.execute("UPDATE runs SET state='error', error=?, finished_at=? "
+                           "WHERE root=? AND cancel_requested_at IS NULL",
                            (f"{error_type(exc)}: {exc}"[:500], time.time(), root))
             LOG.error("root_error", extra=self._log_fields(root=root, error_type=error_type(exc)))
         else:
@@ -771,24 +901,97 @@ class Runtime:
         finally:
             ARTIFACT_READER.reset(reader_token)
             CURRENT_RUN.reset(token)
+            self.wake()
+
+    def _cancel_run(self, db, root):
+        """Record a requested force stop of a run that has no running task."""
+        now = time.time()
+        with db:
+            reason = db.execute("SELECT cancel_reason FROM runs WHERE root=?", (root,)).fetchone()[0]
+            db.execute(
+                "UPDATE runs SET state='cancelled', error=?, finished_at=? WHERE root=?",
+                ("cancelled by force-stop" + (f": {reason}" if reason else ""), now, root))
+            # Requests never sent are dropped. A request whose POST may have happened stays in
+            # reconciliation so a created Issue is still found (and stopped with --children).
+            db.execute("UPDATE outbox SET cancelled_at=? WHERE root=? AND number IS NULL "
+                       "AND actor IS NULL AND cancelled_at IS NULL", (now, root))
+            queue_child_stops(db, root)
+        self.wake()
+        LOG.warning("run_cancelled", extra=self._log_fields(root=root))
 
     async def _runs(self, db, stop, callback):
-        active = {}
+        active, cancelling = {}, set()
         async with asyncio.TaskGroup() as group:
             while not stop.is_set():
                 active = {root: task for root, task in active.items() if not task.done()}
+                cancelling &= active.keys()
+                requested = db.execute(
+                    f"SELECT root FROM runs WHERE cancel_requested_at IS NOT NULL "
+                    f"AND state IN ({','.join('?' for _ in ACTIVE_RUN_STATES)})", ACTIVE_RUN_STATES,
+                ).fetchall()
+                for row in requested:
+                    root = row["root"]
+                    if root not in active:
+                        self._cancel_run(db, root)
+                    elif root not in cancelling:
+                        # Cancel once: a second cancel would interrupt the wait for an in-flight command.
+                        cancelling.add(root)
+                        active[root].cancel()
+                        LOG.warning("run_cancelling", extra=self._log_fields(root=root))
                 rows = db.execute("""
                     SELECT r.root, r.input, i.result FROM runs r LEFT JOIN issues i ON i.number=r.root
                     LEFT JOIN issues b ON b.number=r.blocked_issue
-                    WHERE r.state IN ('ready', 'running') OR (r.state='blocked' AND b.event_id<>r.blocked_event)
+                    WHERE r.cancel_requested_at IS NULL AND (
+                        r.state IN ('ready', 'running') OR (r.state='blocked' AND b.event_id<>r.blocked_event))
                 """).fetchall()
                 for row in rows:
                     root = row["root"]
                     if root not in active:
                         active[root] = group.create_task(self._run_root(db, callback, row))
-                await asyncio.sleep(POLL_INTERVAL)
+                await self._idle(stop)
             for task in active.values():
                 task.cancel()
+
+    async def _send_stop(self, db, row):
+        reason = db.execute("SELECT cancel_reason FROM runs WHERE root=?", (row["root"],)).fetchone()[0]
+        await external(self.gitea.comment, row["number"], stop_comment(row["root"], reason))
+        with db:
+            db.execute("UPDATE stops SET sent_at=?, last_error=NULL WHERE number=?",
+                       (time.time(), row["number"]))
+        LOG.warning("child_stop_requested", extra=self._log_fields(root=row["root"], issue=row["number"]))
+
+    async def _stops(self, db, stop):
+        while not stop.is_set():
+            row = db.execute("SELECT * FROM stops WHERE sent_at IS NULL AND retry_at<=? ORDER BY rowid LIMIT 1",
+                             (time.time(),)).fetchone()
+            if row is None:
+                await self._idle(stop, self._due(db, "stops", "sent_at IS NULL"))
+            else:
+                await self._process(db, row, "stops", "number", self._send_stop)
+
+    def _listen(self):
+        """Bind the wake-up socket that control commands notify after writing the database."""
+        path = self.database.parent / WAKE_SOCKET
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            path.unlink(missing_ok=True)  # left by an earlier process; the state lock is held
+            sock.bind(str(path))
+            sock.setblocking(False)
+        except OSError:
+            sock.close()
+            LOG.warning("wake_socket_unavailable", extra=self._log_fields())
+            return None
+
+        def drain():
+            try:
+                while True:
+                    sock.recv(64)
+            except OSError:
+                pass
+            self.wake()
+
+        asyncio.get_running_loop().add_reader(sock.fileno(), drain)
+        return sock
 
     async def run(self, callback, stop):
         from .transport import serve
@@ -801,6 +1004,7 @@ class Runtime:
                 raise RuntimeError("workflow database already in use") from None
             db = self._open()
             ready = asyncio.Event()
+            listener = self._listen()
             try:
                 async with asyncio.TaskGroup() as group:
                     group.create_task(serve(self, db, stop, ready))
@@ -808,5 +1012,10 @@ class Runtime:
                     group.create_task(self._events(db, stop))
                     group.create_task(self._dispatches(db, stop))
                     group.create_task(self._runs(db, stop, callback))
+                    group.create_task(self._stops(db, stop))
             finally:
+                if listener is not None:
+                    asyncio.get_running_loop().remove_reader(listener.fileno())
+                    listener.close()
+                    (self.database.parent / WAKE_SOCKET).unlink(missing_ok=True)
                 db.close()

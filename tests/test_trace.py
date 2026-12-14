@@ -53,6 +53,8 @@ class TraceTests(unittest.IsolatedAsyncioTestCase):
                     while not until(db):
                         if finish:
                             self.finish_children(db)
+                            # Tests write the database directly; production writers call wake().
+                            self.runtime.wake()
                         await asyncio.sleep(0.05)
             finally:
                 stop.set()

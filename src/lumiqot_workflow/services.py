@@ -172,6 +172,12 @@ class Gitea:
             raise Retryable("Issue POST needs reconciliation")
         return number
 
+    def comment(self, number, body):
+        """Post an Issue comment. A lost response may repeat it, so use idempotent commands only."""
+        result = self.api(f"{self.endpoint}/issues/{number}/comments", {"body": body})
+        if not isinstance(result, dict) or type(result.get("id")) is not int:
+            raise Retryable("invalid Gitea comment response")
+
     def check_definition(self):
         with TemporaryDirectory() as tmp:
             self._check_definition(Path(tmp), check_head=True)

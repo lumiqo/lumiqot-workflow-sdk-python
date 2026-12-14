@@ -809,6 +809,8 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
             try:
                 async with asyncio.timeout(10):
                     while not until(db):
+                        # Tests write the database directly; production writers call wake().
+                        runtime.wake()
                         await asyncio.sleep(0.05)
             finally:
                 stop.set()

@@ -1,7 +1,8 @@
-"""Control commands for an installed workflow: submit runs and report their state.
+"""Control commands for an installed workflow: submit, force-stop and report runs.
 
 The installed script runs these when started with arguments (``workflow.py submit``);
-the service itself starts without arguments. They only need the workflow state directory.
+the service itself starts without arguments. They only need the workflow state directory;
+after a write they wake the running service through its socket (best effort).
 """
 
 import json
@@ -10,19 +11,24 @@ import sys
 from pathlib import Path
 
 from .workflow import (
-    MAX_INPUT_BYTES, connect, parse_run_id, run_id, snapshot, submit_run,
+    ACTIVE_RUN_STATES, MAX_INPUT_BYTES, cancel_reason, connect, notify, parse_run_id,
+    request_cancel, run_id, snapshot, submit_run,
 )
 
 STATES = {"ready": "submitted", "running": "running", "blocked": "blocked",
-          "error": "failed", "done": "completed"}
+          "error": "failed", "done": "completed", "cancelled": "cancelled"}
 DATABASE = "workflow-v2.sqlite3"
 
 
-def _database():
+def _state_dir():
     state = os.environ.get("LUMIQOT_WORKFLOW_STATE_DIR")
     if not state or not Path(state).is_absolute():
         raise ValueError("LUMIQOT_WORKFLOW_STATE_DIR must be an absolute path")
-    return connect(Path(state) / DATABASE)
+    return Path(state)
+
+
+def _database():
+    return connect(_state_dir() / DATABASE)
 
 
 def _loads(text):
@@ -40,24 +46,45 @@ def _revision():
             os.environ.get("LUMIQOT_WORKFLOW_LOCK_SHA256") or None)
 
 
+def _state(row):
+    if row["cancel_requested_at"] is not None and row["state"] in ACTIVE_RUN_STATES:
+        return "cancelling"  # requested; the service has not applied it yet
+    return STATES.get(row["state"], row["state"])
+
+
 def _summary(row):
     return {
-        "run_id": run_id(row["root"]), "state": STATES.get(row["state"], row["state"]),
+        "run_id": run_id(row["root"]), "state": _state(row),
         "revision": row["revision"], "source_sha256": row["source_sha256"],
         "lock_sha256": row["lock_sha256"],
         "legacy": row["root"] > 0, "created_at": row["created_at"],
         "started_at": row["started_at"], "finished_at": row["finished_at"],
+        "cancel_requested_at": row["cancel_requested_at"],
+        "cancel_children": bool(row["cancel_children"]),
     }
+
+
+def _child_state(state, cancelled_at):
+    return state or ("cancelled" if cancelled_at is not None else "dispatching")
+
+
+def _stop(row):
+    if row["stop_number"] is None:
+        return None
+    return "sent" if row["stop_sent_at"] is not None else "pending"
 
 
 def _children(db, root):
     rows = db.execute("""
-        SELECT o.title, o.profile, o.number, o.last_error, i.state, i.error
-        FROM outbox o LEFT JOIN issues i ON i.number=o.number WHERE o.root=? ORDER BY o.rowid
+        SELECT o.title, o.profile, o.number, o.last_error, o.cancelled_at, i.state, i.error,
+            s.number AS stop_number, s.sent_at AS stop_sent_at
+        FROM outbox o LEFT JOIN issues i ON i.number=o.number LEFT JOIN stops s ON s.number=o.number
+        WHERE o.root=? ORDER BY o.rowid
     """, (root,)).fetchall()
     return [{
         "title": row["title"], "profile": row["profile"], "issue": row["number"],
-        "state": row["state"] or "dispatching", "error": row["error"] or row["last_error"],
+        "state": _child_state(row["state"], row["cancelled_at"]),
+        "error": row["error"] or row["last_error"], "stop": _stop(row),
     } for row in rows]
 
 
@@ -105,10 +132,10 @@ def trace(db, row):
             for index, entry in enumerate(plan["entries"]):
                 item = saved.get(index, {})
                 child = db.execute(
-                    "SELECT o.number, o.last_error, i.state, i.error FROM outbox o "
+                    "SELECT o.number, o.last_error, o.cancelled_at, i.state, i.error FROM outbox o "
                     "LEFT JOIN issues i ON i.number=o.number WHERE o.marker=?",
                     (item.get("marker"),)).fetchone() if item.get("marker") else None
-                state = (child["state"] or "dispatching") if child else "planned"
+                state = _child_state(child["state"], child["cancelled_at"]) if child else "planned"
                 counts[state] = counts.get(state, 0) + 1
                 members.append({
                     "index": index, "source": _site(item.get("source")), "title": entry["task"].strip().splitlines()[0][:200] if entry["task"].strip() else "",
@@ -136,6 +163,47 @@ def _order(db):
     return db.execute("SELECT * FROM runs ORDER BY COALESCE(created_at, 0) DESC, ABS(root) DESC").fetchall()
 
 
+def _cancel_options(rest):
+    usage = ValueError("usage: cancel (--run ID | --all) [--children] [--reason TEXT]")
+    target, children, reason = None, False, None
+    items = iter(rest)
+    for item in items:
+        if item == "--run" and target is None:
+            target = parse_run_id(next(items, ""))
+        elif item == "--all" and target is None:
+            target = "all"
+        elif item == "--children" and not children:
+            children = True
+        elif item == "--reason" and reason is None:
+            reason = cancel_reason(next(items, None) or "")
+        else:
+            raise usage
+    if target is None:
+        raise usage
+    return target, children, reason
+
+
+def cancel(rest):
+    """Durably request a force stop of one run (--run) or every unfinished run (--all)."""
+    target, children, reason = _cancel_options(rest)
+    db = _database()
+    try:
+        with db:
+            if target == "all":
+                roots = [row["root"] for row in db.execute(
+                    f"SELECT root FROM runs WHERE state IN ({','.join('?' for _ in ACTIVE_RUN_STATES)})",
+                    ACTIVE_RUN_STATES)]
+            else:
+                roots = [target]
+            requested = {root: request_cancel(db, root, children=children, reason=reason) for root in roots}
+        rows = [db.execute("SELECT * FROM runs WHERE root=?", (root,)).fetchone() for root in roots]
+    finally:
+        db.close()
+    if any(requested.values()):
+        notify(_state_dir())
+    return {"runs": [dict(_summary(row), requested=requested[row["root"]]) for row in rows]}
+
+
 def main(args):
     try:
         command, rest = args[0], args[1:]
@@ -154,6 +222,7 @@ def main(args):
                 root = submit_run(db, value, revision, source, lock)
             finally:
                 db.close()
+            notify(_state_dir())
             print(json.dumps({"run_id": run_id(root), "state": "submitted", "revision": revision}))
         elif command == "runs" and not rest:
             db = _database()
@@ -186,8 +255,11 @@ def main(args):
                 print(json.dumps(trace(db, row)))
             finally:
                 db.close()
+        elif command == "cancel":
+            print(json.dumps(cancel(rest)))
         else:
-            raise ValueError("usage: submit | runs | status [--run ID] | trace --run ID [--json]")
+            raise ValueError("usage: submit | runs | status [--run ID] | trace --run ID [--json] | "
+                             "cancel (--run ID | --all) [--children] [--reason TEXT]")
     except (ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
