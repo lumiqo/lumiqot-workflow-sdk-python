@@ -21,6 +21,8 @@ async def main(theme):
             inputs=history,
             branch=f"research/trial-{i:03d}",
         )
+        if not candidate.success:
+            continue
         result = await evaluate(
             job_id=candidate.job_id,
             cwd_repository="lumiqo/jsonlf",

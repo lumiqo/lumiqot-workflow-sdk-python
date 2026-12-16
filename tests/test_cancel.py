@@ -129,14 +129,15 @@ class WakeTests(Base):
         self.gitea()
 
         async def callback(_):
-            return (await agent("child"))[0].value
+            return (await agent("child")).results[0].value
 
         self.submit()
         loops = ("_runs", "_dispatches", "_events")
         with patch.object(Gitea, "verify", return_value=parse_records(b"7", artifact(50), set())):
             async with Service(self.runtime, callback, loops) as service:
                 await service.until(lambda db: db.execute("SELECT MAX(number) FROM outbox").fetchone()[0] == 50)
-                event = envelope(50, "done")
+                event = dict(envelope(50, "done", "turn_finished"), result="implemented",
+                             issue_state="closed", publication="pushed", awaiting_input=False)
                 self.runtime._receive(service.db, event["type"], json.dumps(event))
                 await service.until(lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "done")
         self.assertEqual(self.one("SELECT result FROM runs")[0], "7")

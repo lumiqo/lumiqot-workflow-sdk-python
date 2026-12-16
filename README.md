@@ -1,4 +1,4 @@
-# Lumiqot Workflow SDK v2
+# Lumiqot Workflow SDK v3
 
 Write one Python script with PEP 723 metadata. The CLI installs the script as
 a service. `lumiqot workflow run NAME < input.json` starts a run with a JSON
@@ -11,11 +11,13 @@ from lumiqot_workflow import agent, parallel, workflow
 @workflow
 async def main(brief):  # the JSON value given to `workflow run`
     targets = await agent("List competing products, one object with a name per line", inputs=[brief])
+    if not targets.success:
+        return targets
     findings = await parallel(
         agent(f"Research features of {target['name']}", inputs=[target])
-        for target in targets
+        for target in targets.results
     )
-    return await agent("Write a comparison and attach files/report.md", inputs=[*findings])
+    return await agent("Write a comparison and attach files/report.md", inputs=[o.results for o in findings if o.success])
 
 if __name__ == "__main__":
     main()
@@ -49,7 +51,9 @@ and return a JSON-serializable value, which `status` reports as the result.
 For AI preprocessing, call `agent()` explicitly with the input. Each run has
 its own ID, input, state, child Issues and result. `status` reports the
 state (`submitted`, `running`, `blocked`, `completed`, `failed`), the child
-tasks created so far with their states, and the result or error. Dynamic
+tasks created so far with their states, and the result or error.
+For a finished turn, both `status` children and `trace` members include the
+Worker outcome in `status`, the SDK verdict in `success` and optional `message`. Dynamic
 workflows have no fixed total. A force-stopped run is `cancelling` until the
 service applies the request, then `cancelled`.
 
@@ -114,38 +118,32 @@ prints its stdout. Until then, run the script directly with `LUMIQOT_WORKFLOW_ST
 - The data is stored in `plans.metadata` once, when a call is first planned. Replay never rewrites it, never
   compares it, and databases saved before this release simply show `source: null`.
 
-## Waiting for one Worker turn
+## Child outcomes
 
-Use `wait_turn()` when the workflow needs to act on a partial result or a request for input.
-Install a Worker that publishes `lumiqo.events.issue.turn_finished` before using this API.
-Older Workers cannot wake these waits. Reinstall the workflow with the updated SDK dependency.
+Install a Worker that publishes `lumiqo.events.issue.turn_finished`. Each
+`await agent(...)` returns a `TurnResult` for the first accepted turn.
+`wait_turn()` and `wait_completed()` have the same behavior. Choose one
+await per request. Each await creates a separate dispatch plan entry.
 
-```python
-turn = await agent("Prepare a draft for review").wait_turn()
-if turn.awaiting_input:
-    return {"review_issue": turn.number, "status": turn.status, "draft": turn.results}
-if turn.status in ("implemented", "answered") and turn.results is not None:
-    return turn.results
-return {"issue": turn.number, "status": turn.status, "error": turn.artifact_error}
-```
+| Worker `status` (the event's `result`) | `success` |
+| --- | --- |
+| `implemented`, `answered`, `implemented_pending` | True after artifact verification, including an empty JSONL file |
+| `pending`, `invalid`, `failed`, `stopped`, `abandoned`, unknown outcomes | False |
 
-The first accepted outcome is saved for replay. `TurnResult.status` is the Worker's
-`result` field. It can be `pending`, `implemented_pending`, `answered`, `implemented`,
-`invalid` or `failed`. Failure is returned as a value. The object also exposes
-`number`, `job_id`, `turn`, `attempt`, `issue_state`, `publication` and `awaiting_input`.
-Only verified artifacts appear in `results`. A rejected artifact leaves `results` empty
-(`None`) and sets `artifact_error`. Temporary verification errors are retried.
+`results` contains verified `Results` on success and `None` otherwise.
+Permanent verification failures set `artifact_error`. Temporary errors
+retry the same event. `awaiting_input` describes the Worker conversation
+and can be true on success. Other fields include `number`, `job_id`,
+`turn`, `attempt`, `issue_state` and `publication`.
 
-Choose one wait per request. Each await creates a separate call in the dispatch plan.
-`await agent(...).wait_completed()` is equivalent to `await agent(...)`.
-These calls and `parallel()` retain the existing Issue completion and recovery behavior.
+`message` is optional recovery text from the Worker, or `None`. It may
+include a stop reason, a working directory or a possible archive location.
+Use `status` and `success` for decisions. Storage locations may no longer exist.
 
 ## Results and input references
 
 - `agent(task, inputs=...)` prepares a request. Await it directly to dispatch
-  one Issue, or pass requests to `await parallel(...)`. Each call returns
-  verified `Results` for one Issue. A `for` loop or multiple parallel groups
-  can use the same artifact contract throughout.
+  one Issue, or pass requests to `await parallel(...)`.
 - `agent(..., profile="codex")` selects the Worker profile for that child
   Issue, for example `profile="claude"` or `"qwen-bridge"`. The SDK creates
   the Issue with the matching label, which must exist in the task repository,
@@ -153,11 +151,9 @@ These calls and `parallel()` retain the existing Issue completion and recovery b
   plan, so changing it on replay halts the run like any other plan change.
   Plans and databases saved before profiles existed continue as `codex`.
 - `parallel` accepts an iterable of agent requests. It always waits for every
-  child outcome and returns a `list[Results | IssueFailed]` in input order,
-  even if Issue numbering or completion order differs. A failed child is a
-  returned `IssueFailed` value, not an exception (there is no
-  `return_exceptions` option). Unexpected internal exceptions and
-  cancellation still propagate. See "Parallel failures" below. An empty group returns `[]`. The service bounds concurrent Issue
+  child outcome and returns a `list[TurnResult]` in input order.
+  Unexpected internal exceptions and cancellation still propagate.
+  An empty group returns `[]`. The service bounds concurrent Issue
   submissions. Worker scheduling for the shared repository still applies.
 - `Results` is a sequence, including when empty. `len(results)` is the
   number of JSONL records. A `Record` exposes `value` for any JSON value,
@@ -175,8 +171,10 @@ These calls and `parallel()` retain the existing Issue completion and recovery b
   ```python
   import csv, io
 
-  results = await agent("Export the table as files/table.csv and list it in files")
-  data = await results[0].read_file("files/table.csv")
+  turn = await agent("Export the table as files/table.csv and list it in files")
+  if not turn.success:
+      return turn
+  data = await turn.results[0].read_file("files/table.csv")
   rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
   ```
 
@@ -253,6 +251,8 @@ async def main(theme):
             inputs=history,
             branch=f"research/trial-{i:03d}",
         )
+        if not candidate.success:
+            continue
         result = await evaluate(
             job_id=candidate.job_id,
             cwd_repository="lumiqo/jsonlf",
@@ -279,7 +279,7 @@ subcommands, so it needs a Worker that has the Evaluator names.
 - `agent(..., branch="research/trial-001")` adds `/ai branch research/trial-001` to the child Issue. The
   Worker creates a missing branch. Omit it for the previous behaviour; plans and markers saved without
   a branch are unchanged. A different branch on replay is a `ReplayMismatch`.
-- `Results.job_id` is the `job_id` of the Worker's completed event, saved with the result and restored on
+- `Results.job_id` is the `job_id` of the Worker's turn event, saved with the result and restored on
   replay. For results saved before this release it is recovered from the stored event; if that is not
   available it is `None`, and `evaluate(job_id=None, ...)` then needs `repository=`.
 - `evaluate(*, job_id=None, repository=None, branch=..., revisions=..., cwd_repository=None, cwd=".", command,
@@ -338,7 +338,7 @@ the CLI's stderr text, because the Worker exit code 3 covers both.
   created is still found.
 - Child Issues that are already running keep running by default. With `--children` the
   service posts `/ai stop Workflow run run-N was force-stopped[: reason]` to every child Issue
-  that is not `verified`, `failed` or `rejected`, also to one confirmed later by
+  that has no final outcome, also to one confirmed later by
   reconciliation. Posting is retried until Gitea accepts it, and a lost response may post
   it twice (the Worker ignores a stop for a turn already stopped). `children[].stop` is
   `pending` or `sent`. Asking again with `--children` adds the child stops to a run that
@@ -387,14 +387,10 @@ in this interface, so the same POST is never automatically sent again in
 that case. An operator must reconcile the marker with Gitea and confirm
 whether the request took effect before attempting recovery.
 
-A Worker failure or rejected publication raises `IssueFailed` at the
-await for that Issue (`IssueFailed` is exported from `lumiqot_workflow`). An uncaught `IssueFailed` blocks that run until
-a new Worker event for the same Issue, then replays the run. Retry and
-recover the existing Issue using Worker procedures. Verified results remain
-fixed. Older events, duplicate deliveries, and delayed starts from a
-finished attempt cannot replace them. A manual Issue close or absent
-event is insufficient to establish success. If broker history has expired,
-reconcile with the Worker before proceeding.
+The SDK saves both successful and failed outcomes for replay. Later
+turns, duplicate deliveries and companion `completed` or `failed` events
+cannot change a child outcome. Missing turn events can leave a request
+waiting indefinitely. If broker history expired, reconcile with the Worker.
 
 Use `lumiqot workflow logs NAME [--run ID]` (or
 `journalctl -u lumiqot-workflow-script-NAME.service`) for the service
@@ -408,27 +404,23 @@ same revision is always allowed. Uninstall retains
 repositories, Issues, artifacts, and state. Existing v1 installations
 retain their original state and may be uninstalled independently.
 
-## Parallel failures
+## Migration to v3
 
-Behavior change: `parallel` no longer raises on the first child failure.
-It waits for all children and returns `Results` or `IssueFailed` per slot.
-Code that passed the list straight on must now check for failures:
+Update scripts before upgrading their SDK lock. Finish or cancel active
+runs before changing revisions. Replace iteration or indexing on the
+return value of `await agent()` with access through `.results` after
+checking `.success`. Pass `turn.results` to downstream `inputs`.
+Replace `IssueFailed` exception handlers and type checks with explicit
+failure handling. A normal return completes the workflow even if some
+children failed. Raise an exception to fail the whole run.
 
 ```python
-outcomes = await parallel(agent(f"Research {t['name']}", inputs=[t]) for t in targets)
-for outcome in outcomes:
-    if isinstance(outcome, IssueFailed):
-        raise outcome  # require every child to succeed; blocks the run for recovery
+outcomes = await parallel(agent(task) for task in tasks)
+if not any(o.success for o in outcomes):
+    raise RuntimeError("No usable outputs")
+return {"outputs": [o.results for o in outcomes if o.success],
+        "failures": [o for o in outcomes if not o.success]}
 ```
-
-A single `await agent()` is unchanged and raises `IssueFailed`. Failed
-outcomes are not frozen or saved: on replay the SDK reads each child's
-current state. Once a failed child is recovered, replay sees its new
-results, which may take a different branch than the earlier run. The saved
-dispatch plan is not altered, so a changed plan stops with the existing
-`ReplayMismatch` error.
-
-## Migration
 
 Databases from earlier releases gain the run columns in place. Root Issues
 created before the upgraded SDK first opened the database still start runs,
@@ -436,7 +428,9 @@ which finish and appear as `issue-N`; later root Issues are ignored, and
 fresh databases admit none. A script already installed keeps its locked SDK
 until a changed script is installed or submitted under the same name (legacy runs
 from before revisions have no revision recorded). Existing child Issues, results and
-state are unchanged.
+state are unchanged. When replaying pre-v3 snapshots without a turn event,
+the SDK represents completed work as `implemented` (including answers),
+uses `unknown` for publication, and preserves any verification error.
 
 ## Tests
 

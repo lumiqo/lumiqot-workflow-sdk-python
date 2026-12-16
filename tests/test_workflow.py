@@ -21,7 +21,7 @@ from unittest.mock import patch
 import nats
 from nats.aio.msg import Msg
 
-from lumiqot_workflow import Artifact, IssueFailed, agent, parallel, workflow
+from lumiqot_workflow import Artifact, TurnResult, agent, parallel, workflow
 from lumiqot_workflow.model import (
     ARTIFACT_KIND, MAX_ARTIFACT_READ_BYTES, PREFIX, Rejected, Retryable, parse_records,
 )
@@ -445,16 +445,13 @@ class TrackerFixture:
 
 async def fixture_script(root):
     targets = await agent("Enumerate products", inputs=[root])
-    findings = await parallel(agent(f"Inspect {target['name']}", inputs=[target]) for target in targets)
-    for outcome in findings:
-        if isinstance(outcome, IssueFailed):
-            raise outcome
+    findings = await parallel(agent(f"Inspect {target['name']}", inputs=[target]) for target in targets.results)
     if not any(findings):
         raise AssertionError("fixture expected a nonempty map")
     assert await parallel([]) == []
     followup = await parallel(agent(f"Refine {record['name']}", inputs=[record])
-                              for result in findings for record in result)
-    return await agent("Write report", inputs=followup)
+                              for result in findings for record in result.results)
+    return (await agent("Write report", inputs=[o.results for o in followup])).results
 
 
 def run_fixture(root, mode):
@@ -565,6 +562,9 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
 
         async def publish(number, name, state="completed", data=None, *, attempt=1):
             event = envelope(number, name, state, attempt=attempt)
+            if state == "completed":
+                event.update(type=PREFIX + "turn_finished", status="turn_finished", result="implemented",
+                             issue_state="closed", publication="pushed", awaiting_input=False)
             event["repository"] = "workflow.gitea/tasks"
             if data is not None:
                 out = root / "artifact" / "results" / str(number)
@@ -606,9 +606,9 @@ class RestartTests(unittest.IsolatedAsyncioTestCase):
         map_second = await self.until(lambda: number("Inspect second"))
         map_first = await self.until(lambda: number("Inspect first"))
         await publish(map_second, "second-done", data='{"name":"second"}\n')
-        await self.until(lambda: outcome("second-done", "verified"))
+        await self.until(lambda: outcome("second-done", "turn_finished"))
         await publish(map_first, "first-failed", "failed")
-        await self.until(lambda: one("SELECT state FROM runs") == ("blocked",))
+        await self.until(lambda: outcome("first-failed", "ignored"))
         self.assertIsNone(number("Refine second"))
         await stop_process(third)
         self.assertEqual(third.returncode, -signal.SIGKILL)
@@ -654,13 +654,15 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_turn_waits_and_completion_replay(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         runtime = Runtime("turn-test", root / "db", config(), 20)
-        outcomes = ("implemented_pending", "pending", "failed", "invalid", "answered")
+        outcomes = ("implemented_pending", "pending", "failed", "invalid", "answered",
+                    "abandoned", "stopped", "implemented", "answered")
+        message = "Stopped by user.\nWorking directory: /tmp/作業"
         with closing(runtime._open()) as db:
             run = _Run(runtime, db, 1)
-            for status in outcomes:
-                run.plan([agent(status)], mode="turn")
-            run.plan([agent("complete")], mode="agent")
-            self.finish_children(db, dict.fromkeys(range(6), "waiting"))
+            run.plan([agent(status) for status in outcomes[:7]], mode="parallel")
+            for status in outcomes[7:]:
+                run.plan([agent(status)], mode="agent")
+            self.finish_children(db, dict.fromkeys(range(len(outcomes)), "waiting"))
 
             async def receive(event):
                 runtime._receive(db, event["type"], json.dumps(event))
@@ -669,48 +671,63 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
                 if row:
                     await runtime._event(db, row)
 
-            for index, status in enumerate(outcomes):
-                event = dict(envelope(100 + index, status, "turn_finished"), result=status,
-                             issue_state="closed" if status in ("answered", "invalid") else "open",
-                             publication="pushed" if index == 0 else "none",
-                             awaiting_input=status.endswith("pending"))
-                if index == 0:
+            for i, status in enumerate(outcomes):
+                number = 100 + i
+                event = dict(envelope(number, str(i), "turn_finished"), result=status,
+                             issue_state="closed" if status in ("answered", "implemented", "invalid", "abandoned") else "open",
+                             publication="pushed" if i in (0, 7, 8) else "none",
+                             awaiting_input=status.endswith("pending") or status == "stopped")
+                if status in ("failed", "abandoned", "stopped"):
+                    event["message"] = message
+                if i == 0:
                     await receive(dict(event, event_id="malformed", awaiting_input=1))
                     self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
-                    await receive(dict(event, issue_number=105, event_id="ignored"))
-                    await receive(envelope(100, "prior", "failed"))
-                    self.assertEqual([r[0] for r in db.execute("SELECT state FROM issues")], ["waiting"] * 6)
-                if index == 4:
-                    event.pop("artifact_commit")
-                if index == 0:
-                    with patch.object(Gitea, "verify", return_value=parse_records(b'42', artifact(100), set())) as verify:
+                await receive(envelope(number, f"prior-{i}", "failed" if i == 2 else "completed"))
+                self.assertEqual(db.execute("SELECT state FROM issues WHERE number=?", (number,)).fetchone()[0],
+                                 "waiting")
+                if i == 0:
+                    with patch.object(Gitea, "verify", side_effect=Retryable("offline")):
+                        with self.assertRaises(Retryable):
+                            await receive(event)
+                    await receive(dict(event, event_id="during-retry", turn=2, result="abandoned"))
+                if i in (0, 7, 8):
+                    verified = parse_records(b"" if i == 8 else b"42", artifact(number), set())
+                    with patch.object(Gitea, "verify", return_value=verified) as verify:
                         await receive(event)
                         await receive(event)
-                        await receive(envelope(100, "late", "started"))
-                        await receive(dict(event, event_id="next", turn=2, result="implemented"))
                         verify.assert_called_once()
                 else:
+                    event.pop("artifact_commit")
                     await receive(event)
-            with patch.object(Gitea, "verify", return_value=parse_records(b'43', artifact(105), set())):
-                await receive(envelope(105, "completed"))
+                await receive(dict(event, event_id=f"next-{i}", turn=2, result="abandoned"))
+                await receive(envelope(number, f"late-{i}", "started", attempt=2))
 
-        with closing(runtime._open()) as db:
-            token = CURRENT_RUN.set(_Run(runtime, db, 1))
-            try:
-                async with asyncio.timeout(1):
-                    for index, status in enumerate(outcomes):
-                        outcome = await agent(status).wait_turn()
+        for _ in range(2):
+            with closing(runtime._open()) as db:
+                token = CURRENT_RUN.set(_Run(runtime, db, 1))
+                try:
+                    async with asyncio.timeout(1):
+                        saved = await parallel(agent(status) for status in outcomes[:7])
+                        saved.append(await agent("implemented"))
+                        saved.append(await agent("answered").wait_completed())
+                    children = control._children(db, 1)
+                    for i, (status, outcome) in enumerate(zip(outcomes, saved, strict=True)):
+                        self.assertEqual(children[i]["success"], outcome.success)
+                        self.assertEqual(children[i]["message"], outcome.message)
+                        self.assertEqual(children[i]["status"], status)
+                        self.assertIsInstance(outcome, TurnResult)
                         self.assertEqual(outcome.status, status)
-                        self.assertEqual(outcome.awaiting_input, status.endswith("pending"))
-                        self.assertEqual(bool(outcome.artifact_error), status == "answered")
-                        if index == 0:
-                            self.assertEqual(outcome.results[0].value, 42)
+                        self.assertEqual(outcome.success, i in (0, 7, 8))
+                        self.assertEqual(outcome.message, message if i in (2, 5, 6) else None)
+                        self.assertEqual(outcome.awaiting_input, status.endswith("pending") or status == "stopped")
+                        self.assertEqual(bool(outcome.artifact_error), i == 4)
+                        if outcome.success:
                             self.assertEqual(outcome.results.job_id, "job")
+                            self.assertEqual(len(outcome.results), 0 if i == 8 else 1)
                         else:
                             self.assertIsNone(outcome.results)
-                    self.assertEqual((await agent("complete").wait_completed())[0].value, 43)
-            finally:
-                CURRENT_RUN.reset(token)
+                finally:
+                    CURRENT_RUN.reset(token)
 
     async def test_replay_checks_batch_shape_before_dispatch(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -950,12 +967,12 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         runtime, _ = await self.parallel_run(
             callback, {2: "verified", 0: "failed", 1: "verified"},
             lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "done")
-        self.assertIsInstance(seen[0], IssueFailed)
+        self.assertFalse(seen[0].success)
         self.assertEqual(seen[0].number, 100)
-        self.assertEqual([seen[1][0].value, seen[2][0].value], [101, 102])
+        self.assertEqual([seen[1].results[0].value, seen[2].results[0].value], [101, 102])
         with closing(runtime._open()) as db:
             self.assertEqual(json.loads(db.execute("SELECT result FROM runs").fetchone()[0]),
-                             ["IssueFailed", "Results", "Results"])
+                             ["TurnResult"] * 3)
 
     async def test_parallel_waits_for_remaining_children(self):
         events = []
@@ -991,7 +1008,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_parallel_all_failures_are_values(self):
         async def callback(_):
             outcomes = await parallel([agent("a"), agent("b")])
-            return [o.number for o in outcomes if isinstance(o, IssueFailed)]
+            return [o.number for o in outcomes if not o.success]
 
         runtime, _ = await self.parallel_run(
             callback, {0: "failed", 1: "rejected"},
@@ -999,37 +1016,44 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         with closing(runtime._open()) as db:
             self.assertEqual(json.loads(db.execute("SELECT result FROM runs").fetchone()[0]), [100, 101])
 
-    async def test_explicit_reraise_blocks_then_recovery_replays(self):
-        async def callback(_):
-            outcomes = await parallel([agent("a"), agent("b")])
-            for outcome in outcomes:
-                if isinstance(outcome, IssueFailed):
-                    raise outcome
-            return "ok"
+    async def test_failed_turn_continues_to_next_call_and_is_visible_in_trace(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = Runtime("continue-test", root / "db", config(), 20)
+        run = self.submit(runtime, None)
 
-        runtime, _ = await self.parallel_run(
-            callback, {0: "verified", 1: "failed"},
-            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "blocked")
+        async def callback(_):
+            failed = await agent("a")
+            if not failed.success:
+                return [failed, await agent("fallback").wait_turn()]
+
         with closing(runtime._open()) as db:
-            row = db.execute("SELECT * FROM runs").fetchone()
-            self.assertEqual((row["blocked_issue"], row["blocked_event"]), (101, "failed-101"))
-            # A new Worker event for the recovered Issue replays the run with current state.
-            db.execute("UPDATE issues SET state='verified', result=?, error=NULL, event_id='ok' "
-                       "WHERE number=101", (self.result(101),))
-            db.commit()
+            plan = _Run(runtime, db, run)
+            steps = (("a", "agent", "abandoned"), ("fallback", "turn", "pending"))
+            for i, (task, mode, status) in enumerate(steps):
+                marker, = plan.plan([agent(task)], mode=mode)
+                number = 101 + i
+                with db:
+                    db.execute("INSERT INTO issues(number, root) VALUES (?, ?)", (number, run))
+                    db.execute("UPDATE outbox SET number=? WHERE marker=?", (number, marker))
+                event = dict(envelope(number, task, "turn_finished"), result=status,
+                             awaiting_input=bool(i), issue_state="open" if i else "closed", publication="none")
+                if not i:
+                    event["message"] = "Working directory: /work/a"
+                runtime._receive(db, event["type"], json.dumps(event))
+                await runtime._event(db, db.execute("SELECT * FROM events WHERE id=?", (task,)).fetchone())
         await self.run_service(runtime, callback, lambda db: db.execute(
             "SELECT state FROM runs").fetchone()[0] == "done")
         with closing(runtime._open()) as db:
-            self.assertEqual(json.loads(db.execute("SELECT result FROM runs").fetchone()[0]), "ok")
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0], 2)
-
-    async def test_single_agent_still_raises_and_blocks(self):
-        async def callback(_):
-            return await agent("a")
-
-        runtime, _ = await self.parallel_run(
-            callback, {0: "failed"},
-            lambda db: db.execute("SELECT state FROM runs").fetchone()[0] == "blocked")
+            row = db.execute("SELECT * FROM runs").fetchone()
+            saved = json.loads(row["result"])
+            calls = control.trace(db, row)["calls"]
+            self.assertEqual([item["status"] for item in saved], ["abandoned", "pending"])
+            self.assertEqual(saved[0]["message"], "Working directory: /work/a")
+            for call, outcome in zip(calls, saved, strict=True):
+                self.assertFalse(outcome["success"])
+                member = call["members"][0]
+                for key in ("success", "status", "message"):
+                    self.assertEqual(member[key], outcome[key])
 
     async def test_parallel_propagates_unexpected_errors(self):
         async def callback(_):
@@ -1073,7 +1097,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
         out = []
 
         async def callback(_):
-            results = await agent("a")
+            results = (await agent("a")).results
             out.append(await results[0].read_file("files/x.txt"))
             with self.assertRaises(ValueError):
                 await results[0].read_file("files/other.txt")

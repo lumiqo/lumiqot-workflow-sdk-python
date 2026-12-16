@@ -8,7 +8,7 @@
 # description = "Compare features of competing products"
 # ///
 
-from lumiqot_workflow import IssueFailed, agent, parallel, workflow
+from lumiqot_workflow import agent, parallel, workflow
 
 
 @workflow
@@ -19,25 +19,29 @@ async def main(brief):
         "a name field per product. Return zero records if no products qualify.",
         inputs=[brief],
     )
+    if not targets.success:
+        return targets
     findings = await parallel(
         agent(f"Research the features of {target['name']}. Write one finding per record.", inputs=[target])
-        for target in targets
+        for target in targets.results
     )
-    # parallel() waits for every child and returns IssueFailed values instead of raising.
-    # Re-raise one to block the run until that Issue is recovered, or handle it here.
-    for finding in findings:
-        if isinstance(finding, IssueFailed):
-            raise finding
+    failures = [item for item in findings if not item.success]
+    sources = [item.results for item in findings if item.success]
+    if failures and not sources:
+        return {"failures": failures}
     comparison = await agent(
         "Compare the products using the findings. If there are no findings, report that. "
         "Save files/report.md and write one record with a summary and a files array naming the report.",
-        inputs=[brief, *findings],
+        inputs=[brief, *sources],
         profile="claude",  # optional: choose the Worker profile per call (default "codex")
     )
+    if not comparison.success:
+        return {"comparison": comparison, "failures": failures}
     # Record.read_file(path) returns the attachment as bytes, read from the published
     # repository at the exact artifact commit SHA (no checkout, never the latest branch).
-    report = await comparison[0].read_file("files/report.md")
-    return {"summary": comparison[0]["summary"], "report_lines": len(report.decode("utf-8").splitlines())}
+    report = await comparison.results[0].read_file("files/report.md")
+    return {"failures": failures,
+            "summary": comparison.results[0]["summary"], "report_lines": len(report.decode("utf-8").splitlines())}
 
 
 if __name__ == "__main__":

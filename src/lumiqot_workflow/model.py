@@ -180,7 +180,9 @@ def decode_event(subject, payload, provider, repository):
                     or event.get("publication") not in ("none", "local", "pushed")
                     or type(event.get("awaiting_input")) is not bool):
                 return None
-            turn_fields = ("result", "issue_state", "publication", "awaiting_input")
+            if not isinstance(event.get("message"), str):
+                event["message"] = None
+            turn_fields = ("result", "issue_state", "publication", "awaiting_input", "message")
         # Keep only known protocol fields in the inbox.
         commit = event.get("artifact_commit")
         event["artifact_commit"] = {

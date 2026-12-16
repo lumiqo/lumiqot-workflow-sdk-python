@@ -32,7 +32,8 @@ LOG = logging.getLogger(__name__)
 POLL_INTERVAL = 10.0
 WAKE_SOCKET = "wake.sock"
 ACTIVE_RUN_STATES = ("ready", "running", "blocked")
-FINISHED_ISSUE_STATES = ("verified", "failed", "rejected")
+FINISHED_ISSUE_STATES = ("verified", "failed", "rejected", "turn_finished")
+ARTIFACT_OUTCOMES = ("implemented", "answered", "implemented_pending")
 MAX_CANCEL_REASON = 200
 MAX_PENDING_POSTS = 8
 DEFAULT_PROFILE = "codex"
@@ -139,10 +140,19 @@ class TurnResult:
     awaiting_input: bool
     results: Results | None
     artifact_error: str | None
+    message: str | None = None
+
+    @property
+    def success(self) -> bool:
+        return turn_success(self.status, self.results is not None, self.artifact_error)
+
+
+def turn_success(status, has_result, artifact_error):
+    return status in ARTIFACT_OUTCOMES and has_result and artifact_error is None
 
 
 class IssueFailed(RuntimeError):
-    """A child Issue stopped or its published output failed verification."""
+    """Legacy import for v2 scripts. Child failures now return TurnResult."""
 
     def __init__(self, number, event, reason):
         super().__init__(f"Issue #{number}: {reason}")
@@ -288,7 +298,7 @@ def stop_comment(root, reason):
 
 def _encode(value):
     if isinstance(value, TurnResult):
-        return vars(value)
+        return {**vars(value), "success": value.success}
     if isinstance(value, Results):
         return {"artifact": asdict(value.artifact), "job_id": value.job_id,
                 "records": [_encode(row) for row in value]}
@@ -328,15 +338,10 @@ class _AgentCall:
 
     def wait_turn(self):
         """Submit this request and return the first turn outcome, including pending or failure."""
-        return self._wait_turn(call_site())
-
-    async def _wait_turn(self, site) -> TurnResult:
-        run = _current_run()
-        marker, = run.plan([self], mode="turn", source=site)
-        return await run.wait(marker)
+        return _single(self, call_site(), mode="turn")
 
     def wait_completed(self):
-        """Same completion and recovery semantics as awaiting the request directly."""
+        """Alias for awaiting the request directly. Returns the first turn outcome."""
         return _single(self, call_site())
 
     def plan_entry(self):
@@ -373,9 +378,9 @@ def _current_run():
     return run
 
 
-async def _single(call, site=None):
+async def _single(call, site=None, *, mode="agent") -> TurnResult:
     run = _current_run()
-    marker, = run.plan([call], mode="agent", source=site)
+    marker, = run.plan([call], mode=mode, source=site)
     return await run.wait(marker)
 
 
@@ -414,29 +419,18 @@ async def _promote(site, candidate_id, target_branch) -> EvaluationResult:
     return await _current_run().program("promote", request, source=site)
 
 
-async def _outcome(run, marker):
-    try:
-        return await run.wait(marker)
-    except IssueFailed as failure:
-        return failure
-
-
 def parallel(calls: Iterable[_AgentCall]):
-    """Dispatch a group of agent requests and wait for every child outcome.
-
-    Returns one entry per request, in order: Results, or the IssueFailed of a child that
-    failed (returned as a value, not raised; raise it to block the run for recovery).
-    Unexpected errors and cancellation still propagate."""
+    """Wait for all children and return TurnResults in request order."""
     return _parallel(calls, call_site())
 
 
-async def _parallel(calls, site) -> list[Results | IssueFailed]:
+async def _parallel(calls, site) -> list[TurnResult]:
     group = list(calls)
     if any(not isinstance(call, _AgentCall) for call in group):
         raise TypeError("parallel expects requests produced by agent")
     run = _current_run()
     markers = run.plan(group, mode="parallel", source=site)
-    tasks = [asyncio.create_task(_outcome(run, marker)) for marker in markers]
+    tasks = [asyncio.create_task(run.wait(marker)) for marker in markers]
     try:
         return await asyncio.gather(*tasks)
     finally:
@@ -485,7 +479,7 @@ class _Run:
                 )
                 self.db.execute(
                     "INSERT INTO outbox(marker, root, title, body, profile, wait_turn) VALUES (?, ?, ?, ?, ?, ?)",
-                    (marker, self.root, title, body, call.profile, mode == "turn"),
+                    (marker, self.root, title, body, call.profile, True),
                 )
         if not existing:
             self.workflow.wake()
@@ -539,7 +533,7 @@ class _Run:
                             (json.dumps(result.to_json(), sort_keys=True), self.root, position))
         return result
 
-    async def wait(self, marker):
+    async def wait(self, marker) -> TurnResult:
         while True:
             issue = self.db.execute("""
                 SELECT i.* FROM outbox o JOIN issues i ON i.number=o.number WHERE o.marker=?
@@ -551,14 +545,21 @@ class _Run:
                     issue["number"], event["job_id"], event["turn"], event["attempt"],
                     event["result"], event["issue_state"], event["publication"], event["awaiting_input"],
                     result_from_json(issue["result"]) if issue["result"] else None, issue["error"],
+                    event.get("message"),
                 )
-            if issue and issue["state"] == "verified":
-                result = result_from_json(issue["result"])
-                if result.job_id is None:  # saved before job_id was stored; the event still has it
-                    result = replace(result, job_id=self._event_job(issue["event_id"]))
-                return result
-            if issue and issue["state"] in ("failed", "rejected"):
-                raise IssueFailed(issue["number"], issue["event_id"], issue["error"])
+            if issue and issue["state"] in ("verified", "failed", "rejected"):
+                # Pre-v3 snapshots lacked turn metadata. Preserve verified output on replay.
+                result = result_from_json(issue["result"]) if issue["result"] else None
+                job = self._event_job(issue["event_id"])
+                if result is not None and result.job_id is None:
+                    result = replace(result, job_id=job)
+                return TurnResult(
+                    issue["number"], (result.job_id if result is not None else None) or job or "",
+                    issue["turn"], issue["attempt"],
+                    "failed" if issue["state"] == "failed" else "implemented",
+                    "closed" if issue["state"] != "failed" else "unknown", "unknown", False,
+                    result, issue["error"] if issue["state"] == "rejected" else None,
+                )
             await self.workflow._idle()
 
     def _event_job(self, event):
@@ -711,13 +712,17 @@ class Runtime:
                 # Dispatch may have finished while the tracker lookup was in flight.
                 self._admit(db, event, actual)
                 issue = db.execute("SELECT * FROM issues WHERE number=?", (number,)).fetchone()
-        # A turn request consumes only the turn outcome. Its companion completed/failed
-        # message may arrive first. Freeze the first outcome for deterministic replay.
+        # Only legacy root Issues use completed/failed. Pin the child's first
+        # accepted turn even while artifact verification is being retried.
         if issue and issue["state"] not in ("verified", "turn_finished"):
-            request = db.execute("SELECT wait_turn FROM outbox WHERE number=?", (number,)).fetchone()
-            turn = bool(request and request["wait_turn"])
+            child = issue["number"] != issue["root"]
             state = event["status"]
-            matches = state == "started" or (state == "turn_finished") == turn
+            if child and issue["state"] == "verifying":
+                matches = issue["event_id"] == event["event_id"]
+            elif child:
+                matches = issue["state"] not in FINISHED_ISSUE_STATES and state in ("started", "turn_finished")
+            else:
+                matches = state != "turn_finished"
             incoming = (event["turn"], event["attempt"], EVENT_RANK[state], event["recorded_at"])
             current = (issue["turn"], issue["attempt"], issue["event_rank"], issue["recorded_at"])
             if matches and incoming >= current:
@@ -736,9 +741,7 @@ class Runtime:
     async def _apply_event(self, db, event, issue):
         state = event["status"]
         result = error = None
-        verify_turn = state == "turn_finished" and event["result"] in (
-            "implemented", "answered", "implemented_pending",
-        )
+        verify_turn = state == "turn_finished" and event["result"] in ARTIFACT_OUTCOMES
         if state == "completed" or verify_turn:
             try:
                 verified = await external(self.gitea.verify, issue["number"], event["artifact_commit"])
@@ -882,12 +885,6 @@ class Runtime:
                 return
             value = json.loads(row["input"]) if root < 0 else result_from_json(row["result"])
             run.finish(await callback(value))
-        except IssueFailed as exc:
-            with db:
-                db.execute("UPDATE runs SET state='blocked', blocked_issue=?, blocked_event=?, error=? "
-                           "WHERE root=? AND cancel_requested_at IS NULL",
-                           (exc.number, exc.event, str(exc)[:500], root))
-            LOG.warning("root_waiting_for_recovery", extra=self._log_fields(root=root, issue=exc.number))
         except sqlite3.Error:
             raise
         except Exception as exc:
@@ -940,9 +937,7 @@ class Runtime:
                         LOG.warning("run_cancelling", extra=self._log_fields(root=root))
                 rows = db.execute("""
                     SELECT r.root, r.input, i.result FROM runs r LEFT JOIN issues i ON i.number=r.root
-                    LEFT JOIN issues b ON b.number=r.blocked_issue
-                    WHERE r.cancel_requested_at IS NULL AND (
-                        r.state IN ('ready', 'running') OR (r.state='blocked' AND b.event_id<>r.blocked_event))
+                    WHERE r.cancel_requested_at IS NULL AND r.state IN ('ready', 'running', 'blocked')
                 """).fetchall()
                 for row in rows:
                     root = row["root"]

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .workflow import (
     ACTIVE_RUN_STATES, MAX_INPUT_BYTES, cancel_reason, connect, notify, parse_run_id,
-    request_cancel, run_id, snapshot, submit_run,
+    request_cancel, run_id, snapshot, submit_run, turn_success,
 )
 
 STATES = {"ready": "submitted", "running": "running", "blocked": "blocked",
@@ -74,14 +74,27 @@ def _stop(row):
     return "sent" if row["stop_sent_at"] is not None else "pending"
 
 
+def _turn_fields(row):
+    if not row or row["state"] != "turn_finished":
+        return {}
+    event = _loads(row["payload"])
+    return {
+        "status": event["result"], "message": event.get("message"),
+        "success": turn_success(event["result"], bool(row["has_result"]), row["error"]),
+    }
+
+
 def _children(db, root):
     rows = db.execute("""
         SELECT o.title, o.profile, o.number, o.last_error, o.cancelled_at, i.state, i.error,
-            s.number AS stop_number, s.sent_at AS stop_sent_at
+            s.number AS stop_number, s.sent_at AS stop_sent_at, e.payload,
+            (i.result IS NOT NULL) AS has_result
         FROM outbox o LEFT JOIN issues i ON i.number=o.number LEFT JOIN stops s ON s.number=o.number
+        LEFT JOIN events e ON e.id=i.event_id
         WHERE o.root=? ORDER BY o.rowid
     """, (root,)).fetchall()
     return [{
+        **_turn_fields(row),
         "title": row["title"], "profile": row["profile"], "issue": row["number"],
         "state": _child_state(row["state"], row["cancelled_at"]),
         "error": row["error"] or row["last_error"], "stop": _stop(row),
@@ -132,12 +145,14 @@ def trace(db, row):
             for index, entry in enumerate(plan["entries"]):
                 item = saved.get(index, {})
                 child = db.execute(
-                    "SELECT o.number, o.last_error, o.cancelled_at, i.state, i.error FROM outbox o "
-                    "LEFT JOIN issues i ON i.number=o.number WHERE o.marker=?",
+                    "SELECT o.number, o.last_error, o.cancelled_at, i.state, i.error, "
+                    "e.payload, (i.result IS NOT NULL) AS has_result FROM outbox o "
+                    "LEFT JOIN issues i ON i.number=o.number LEFT JOIN events e ON e.id=i.event_id WHERE o.marker=?",
                     (item.get("marker"),)).fetchone() if item.get("marker") else None
                 state = _child_state(child["state"], child["cancelled_at"]) if child else "planned"
                 counts[state] = counts.get(state, 0) + 1
                 members.append({
+                    **_turn_fields(child),
                     "index": index, "source": _site(item.get("source")), "title": entry["task"].strip().splitlines()[0][:200] if entry["task"].strip() else "",
                     "profile": entry["profile"], "branch": entry["branch"],
                     "issue": child["number"] if child else None,
